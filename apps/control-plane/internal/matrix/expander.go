@@ -1,0 +1,166 @@
+package matrix
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+type Step struct {
+	Action   string `json:"action"` // goto | fill | click | waitForSelector | assertText | assertVisible | screenshot
+	Target   string `json:"target,omitempty"`
+	Value    string `json:"value,omitempty"`
+	Expected string `json:"expected,omitempty"`
+}
+
+type DatasetRow struct {
+	Name string            `json:"name"`
+	Vars map[string]string `json:"vars"`
+}
+
+type Viewport struct {
+	Name   string `json:"name"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+}
+
+type ExpandedShard struct {
+	ShardKey string            `json:"shardKey"`
+	RowIndex int               `json:"rowIndex"`
+	RowName  string            `json:"rowName"`
+	RowVars  map[string]string `json:"rowVars"`
+	Viewport Viewport          `json:"viewport"`
+	Steps    []Step            `json:"steps"`
+}
+
+var (
+	placeholderRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}`)
+	nonSlugRe     = regexp.MustCompile(`[^a-z0-9]+`)
+)
+
+func Slugify(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = nonSlugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return "default"
+	}
+	return s
+}
+
+func Interpolate(template string, vars map[string]string) (string, error) {
+	if !strings.Contains(template, "{{") {
+		return template, nil
+	}
+	var missing []string
+	out := placeholderRe.ReplaceAllStringFunc(template, func(match string) string {
+		sub := placeholderRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		key := sub[1]
+		val, ok := vars[key]
+		if !ok {
+			missing = append(missing, key)
+			return match
+		}
+		return val
+	})
+	if len(missing) > 0 {
+		return "", fmt.Errorf("missing template variables: %s", strings.Join(missing, ", "))
+	}
+	return out, nil
+}
+
+// ExpandMatrix computes the Cartesian product of dataset rows x viewports,
+// interpolating {{var}} placeholders across every Playwright step.
+func ExpandMatrix(
+	baseURL string,
+	steps []Step,
+	dataset []DatasetRow,
+	viewports []Viewport,
+) ([]ExpandedShard, error) {
+	if len(steps) == 0 {
+		return nil, fmt.Errorf("suite must define at least one step")
+	}
+	rows := dataset
+	if len(rows) == 0 {
+		rows = []DatasetRow{{Name: "default", Vars: map[string]string{}}}
+	}
+	vps := viewports
+	if len(vps) == 0 {
+		vps = []Viewport{{Name: "desktop", Width: 1440, Height: 900}}
+	}
+
+	shards := make([]ExpandedShard, 0, len(rows)*len(vps))
+	for rIdx, row := range rows {
+		rowName := strings.TrimSpace(row.Name)
+		if rowName == "" {
+			rowName = fmt.Sprintf("row-%d", rIdx+1)
+		}
+
+		// Merge baseUrl into variables so steps can reference {{baseUrl}}
+		mergedVars := make(map[string]string, len(row.Vars)+1)
+		mergedVars["baseUrl"] = strings.TrimRight(baseURL, "/")
+		for k, v := range row.Vars {
+			mergedVars[k] = v
+		}
+
+		for _, vp := range vps {
+			if vp.Width < 200 || vp.Height < 200 {
+				return nil, fmt.Errorf("invalid viewport dimensions for %q: %dx%d", vp.Name, vp.Width, vp.Height)
+			}
+			vpName := Slugify(vp.Name)
+			expandedSteps := make([]Step, 0, len(steps))
+			for sIdx, st := range steps {
+				target, err := Interpolate(st.Target, mergedVars)
+				if err != nil {
+					return nil, fmt.Errorf("row %q step %d target: %w", rowName, sIdx+1, err)
+				}
+				value, err := Interpolate(st.Value, mergedVars)
+				if err != nil {
+					return nil, fmt.Errorf("row %q step %d value: %w", rowName, sIdx+1, err)
+				}
+				expected, err := Interpolate(st.Expected, mergedVars)
+				if err != nil {
+					return nil, fmt.Errorf("row %q step %d expected: %w", rowName, sIdx+1, err)
+				}
+				expandedSteps = append(expandedSteps, Step{
+					Action:   st.Action,
+					Target:   target,
+					Value:    value,
+					Expected: expected,
+				})
+			}
+
+			shards = append(shards, ExpandedShard{
+				ShardKey: fmt.Sprintf("%s__%s", Slugify(rowName), vpName),
+				RowIndex: rIdx,
+				RowName:  rowName,
+				RowVars:  row.Vars,
+				Viewport: Viewport{Name: vpName, Width: vp.Width, Height: vp.Height},
+				Steps:    expandedSteps,
+			})
+		}
+	}
+
+	return shards, nil
+}
+
+// ComputeHMACSignature returns "sha256=<hex>" for GitHub-style webhook verification.
+func ComputeHMACSignature(payload []byte, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(payload)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func VerifyHMACSignature(payload []byte, signatureHeader string, secret string) bool {
+	if secret == "" || signatureHeader == "" {
+		return false
+	}
+	expected := ComputeHMACSignature(payload, secret)
+	return hmac.Equal([]byte(expected), []byte(strings.TrimSpace(signatureHeader)))
+}
