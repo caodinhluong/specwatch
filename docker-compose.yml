@@ -70,6 +70,8 @@ services:
       MINIO_USE_SSL: "false"
       INTERNAL_BASE_URL: http://control-plane:8080
       WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-specwatch-dev-hmac-secret}
+      JWT_SECRET: ${JWT_SECRET:-specwatch-dev-jwt-secret-change-me}
+      WORKER_TOKEN: ${WORKER_TOKEN:-specwatch-dev-worker-token}
       AUTO_SEED: "true"
     ports:
       - "${CONTROL_PLANE_PORT:-8080}:8080"
@@ -92,6 +94,7 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-specwatch}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-specwatch_secret}
       MINIO_BUCKET: ${MINIO_BUCKET:-specwatch-artifacts}
+      WORKER_TOKEN: ${WORKER_TOKEN:-specwatch-dev-worker-token}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
 
   web:

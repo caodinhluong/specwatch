@@ -19,7 +19,8 @@ import (
 
 func main() {
 	cfg := config.Load()
-	ctx := context.Background()
+	ctx, cancelMain := context.WithCancel(context.Background())
+	defer cancelMain()
 
 	pool, err := db.ConnectAndMigrate(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -51,6 +52,8 @@ func main() {
 		Cfg:    cfg,
 	}
 
+	go srv.StartScheduler(ctx)
+
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           api.NewRouter(srv),
@@ -58,7 +61,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("[specwatch-cp] Go Control Plane listening on :%s (bucket=%s, stream=%s)", cfg.Port, cfg.MinioBucket, queue.StreamName)
+		log.Printf("[specwatch-cp] Go Control Plane v2.0 listening on :%s (bucket=%s, stream=%s)", cfg.Port, cfg.MinioBucket, queue.StreamName)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[specwatch-cp] HTTP server error: %v", err)
 		}
@@ -67,6 +70,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	cancelMain()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

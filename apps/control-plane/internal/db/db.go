@@ -27,6 +27,15 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	ddl := `
 	CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
+	CREATE TABLE IF NOT EXISTS users (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		email TEXT NOT NULL UNIQUE,
+		name TEXT NOT NULL,
+		password_hash TEXT NOT NULL,
+		role TEXT NOT NULL DEFAULT 'reviewer',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
 	CREATE TABLE IF NOT EXISTS suites (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 		name TEXT NOT NULL,
@@ -36,14 +45,30 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		steps_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		dataset_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		viewports_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+		mask_selectors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		diff_threshold_pct REAL NOT NULL DEFAULT 0.5,
+		max_retries INTEGER NOT NULL DEFAULT 0,
+		schedule_interval_min INTEGER NOT NULL DEFAULT 0,
+		webhook_url TEXT NOT NULL DEFAULT '',
+		webhook_format TEXT NOT NULL DEFAULT 'generic',
+		webhook_secret TEXT NOT NULL DEFAULT '',
+		last_scheduled_at TIMESTAMPTZ,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS mask_selectors_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS max_retries INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS schedule_interval_min INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS webhook_url TEXT NOT NULL DEFAULT '';
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS webhook_format TEXT NOT NULL DEFAULT 'generic';
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS webhook_secret TEXT NOT NULL DEFAULT '';
+	ALTER TABLE suites ADD COLUMN IF NOT EXISTS last_scheduled_at TIMESTAMPTZ;
+
 	CREATE TABLE IF NOT EXISTS runs (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 		suite_id UUID NOT NULL REFERENCES suites(id) ON DELETE CASCADE,
+		parent_run_id UUID REFERENCES runs(id) ON DELETE SET NULL,
 		trigger_source TEXT NOT NULL DEFAULT 'manual',
 		git_sha TEXT NOT NULL DEFAULT '',
 		git_branch TEXT NOT NULL DEFAULT 'main',
@@ -53,10 +78,16 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		passed_jobs INTEGER NOT NULL DEFAULT 0,
 		failed_jobs INTEGER NOT NULL DEFAULT 0,
 		visual_diffs_count INTEGER NOT NULL DEFAULT 0,
+		flaky_jobs INTEGER NOT NULL DEFAULT 0,
 		started_at TIMESTAMPTZ,
 		finished_at TIMESTAMPTZ,
+		cancelled_at TIMESTAMPTZ,
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
+
+	ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_run_id UUID REFERENCES runs(id) ON DELETE SET NULL;
+	ALTER TABLE runs ADD COLUMN IF NOT EXISTS flaky_jobs INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE runs ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
 
 	CREATE TABLE IF NOT EXISTS job_executions (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -71,9 +102,13 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		viewport_height INTEGER NOT NULL,
 		status TEXT NOT NULL DEFAULT 'queued',
 		duration_ms INTEGER NOT NULL DEFAULT 0,
+		attempt_count INTEGER NOT NULL DEFAULT 1,
+		is_flaky BOOLEAN NOT NULL DEFAULT FALSE,
 		assertions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		console_errors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		network_errors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+		metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+		masked_boxes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
 		baseline_s3_key TEXT NOT NULL DEFAULT '',
 		actual_s3_key TEXT NOT NULL DEFAULT '',
 		diff_s3_key TEXT NOT NULL DEFAULT '',
@@ -87,6 +122,11 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 1;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS is_flaky BOOLEAN NOT NULL DEFAULT FALSE;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS masked_boxes_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
 	CREATE TABLE IF NOT EXISTS visual_baselines (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 		suite_id UUID NOT NULL REFERENCES suites(id) ON DELETE CASCADE,
@@ -94,13 +134,69 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		s3_key TEXT NOT NULL,
 		width INTEGER NOT NULL DEFAULT 0,
 		height INTEGER NOT NULL DEFAULT 0,
+		current_version INTEGER NOT NULL DEFAULT 1,
 		approved_from_job_id UUID,
 		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 		UNIQUE (suite_id, shard_key)
 	);
 
+	ALTER TABLE visual_baselines ADD COLUMN IF NOT EXISTS current_version INTEGER NOT NULL DEFAULT 1;
+
+	CREATE TABLE IF NOT EXISTS baseline_versions (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		suite_id UUID NOT NULL REFERENCES suites(id) ON DELETE CASCADE,
+		shard_key TEXT NOT NULL,
+		version_num INTEGER NOT NULL,
+		s3_key TEXT NOT NULL,
+		width INTEGER NOT NULL DEFAULT 0,
+		height INTEGER NOT NULL DEFAULT 0,
+		approved_by TEXT NOT NULL DEFAULT 'system',
+		approved_from_job_id UUID,
+		note TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		UNIQUE (suite_id, shard_key, version_num)
+	);
+
+	CREATE TABLE IF NOT EXISTS worker_heartbeats (
+		worker_id TEXT PRIMARY KEY,
+		hostname TEXT NOT NULL DEFAULT '',
+		chromium_version TEXT NOT NULL DEFAULT '',
+		concurrency INTEGER NOT NULL DEFAULT 1,
+		in_flight INTEGER NOT NULL DEFAULT 0,
+		completed_jobs INTEGER NOT NULL DEFAULT 0,
+		last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
+	CREATE TABLE IF NOT EXISTS webhook_deliveries (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		suite_id UUID NOT NULL REFERENCES suites(id) ON DELETE CASCADE,
+		run_id UUID REFERENCES runs(id) ON DELETE SET NULL,
+		event_type TEXT NOT NULL,
+		target_url TEXT NOT NULL,
+		format TEXT NOT NULL DEFAULT 'generic',
+		status TEXT NOT NULL DEFAULT 'delivered',
+		http_status INTEGER NOT NULL DEFAULT 0,
+		latency_ms INTEGER NOT NULL DEFAULT 0,
+		error_message TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
+	CREATE TABLE IF NOT EXISTS audit_logs (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		actor_email TEXT NOT NULL,
+		action TEXT NOT NULL,
+		target_type TEXT NOT NULL DEFAULT '',
+		target_id TEXT NOT NULL DEFAULT '',
+		metadata_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
 	CREATE INDEX IF NOT EXISTS runs_suite_created_idx ON runs (suite_id, created_at DESC);
 	CREATE INDEX IF NOT EXISTS jobs_run_idx ON job_executions (run_id, row_index, viewport_name);
+	CREATE INDEX IF NOT EXISTS jobs_suite_shard_idx ON job_executions (suite_id, shard_key, created_at DESC);
+	CREATE INDEX IF NOT EXISTS baseline_versions_lookup_idx ON baseline_versions (suite_id, shard_key, version_num DESC);
+	CREATE INDEX IF NOT EXISTS webhook_deliveries_suite_idx ON webhook_deliveries (suite_id, created_at DESC);
+	CREATE INDEX IF NOT EXISTS audit_logs_created_idx ON audit_logs (created_at DESC);
 	`
 	_, err := pool.Exec(ctx, ddl)
 	if err != nil {

@@ -7,7 +7,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
-    "test": "vitest run"
+    "test": "vitest run tests/visual.test.ts",
+    "test:int": "RUN_INTEGRATION=true vitest run tests/chromium.int.test.ts",
+    "test:e2e": "tsx tests/specwatch.e2e.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.726.0",

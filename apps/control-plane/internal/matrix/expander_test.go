@@ -62,3 +62,13 @@ func TestVerifyHMACSignature(t *testing.T) {
 		t.Fatal("expected wrong secret to fail")
 	}
 }
+
+func TestUnsupportedActionAndSanitizeSelectors(t *testing.T) {
+	if _, err := ExpandMatrix("http://localhost:8080", []Step{{Action: "hackBrowser"}}, nil, nil); err == nil {
+		t.Fatal("expected error for unsupported step action")
+	}
+	clean := SanitizeSelectors([]string{"  .clock ", "", ".clock", "[data-testid='ad']"})
+	if len(clean) != 2 || clean[0] != ".clock" || clean[1] != "[data-testid='ad']" {
+		t.Fatalf("unexpected sanitized selectors: %#v", clean)
+	}
+}

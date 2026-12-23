@@ -7,35 +7,67 @@ on:
 
 jobs:
   control-plane-go:
+    name: Go Control Plane (Unit + Multi-Service Integration + Stress + -race)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/control-plane
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-      - run: go mod tidy
-      - run: go test -v -race ./...
-      - run: go build -o /tmp/specwatch-cp ./cmd/server
+      - name: Start Postgres, NATS JetStream, and MinIO
+        run: docker compose up -d --wait postgres nats minio
+      - name: Run Layer 1 Unit + Layer 3 Integration + Layer 4 Concurrency Stress (-race)
+        working-directory: apps/control-plane
+        env:
+          DATABASE_URL: postgres://specwatch:specwatch_dev@127.0.0.1:5434/specwatch?sslmode=disable
+          NATS_URL: nats://127.0.0.1:4222
+          MINIO_ENDPOINT: 127.0.0.1:9000
+          MINIO_ACCESS_KEY: specwatch
+          MINIO_SECRET_KEY: specwatch_secret
+          MINIO_BUCKET: specwatch-artifacts
+          MINIO_USE_SSL: "false"
+        run: |
+          go test -v -race -tags=integration -cover ./...
+          go build -o /tmp/specwatch-cp ./cmd/server
+      - name: Tear down infra
+        if: always()
+        run: docker compose down -v
 
   worker-ts:
+    name: Playwright Worker (Unit + Real Chromium/MinIO Integration)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/worker
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
+      - name: Install dependencies & Chromium
+        working-directory: apps/worker
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+      - name: Typecheck, build & Layer 1 visual/masking unit tests
+        working-directory: apps/worker
+        run: |
+          npm run typecheck
+          npm run build
+          npm test
+      - name: Start MinIO for Layer 3b Chromium Integration
+        run: docker compose up -d --wait minio
+      - name: Run Layer 3b Real Chromium + Real MinIO Dynamic Masking & Flake Retry
+        working-directory: apps/worker
+        env:
+          MINIO_ENDPOINT: http://127.0.0.1:9000
+          MINIO_ACCESS_KEY: specwatch
+          MINIO_SECRET_KEY: specwatch_secret
+          MINIO_BUCKET: specwatch-artifacts
+        run: npm run test:int
+      - name: Tear down infra
+        if: always()
+        run: docker compose down -v
 
   web-nextjs:
+    name: Next.js 15 Dashboard (Layer 2 Component Tests + Typecheck + Build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -46,5 +78,78 @@ jobs:
         with:
           node-version: 22
       - run: npm install
+      - run: npm test
       - run: npm run typecheck
-      - run: npm run build
+      - run: NEXT_PUBLIC_API_URL=http://localhost:8080 npm run build
+
+  fullstack-e2e:
+    name: Layer 5 Full-Stack Real Chromium E2E
+    runs-on: ubuntu-latest
+    needs: [control-plane-go, worker-ts, web-nextjs]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Control Plane, Worker, and Dashboard
+        run: |
+          (cd apps/control-plane && CGO_ENABLED=0 go build -o /tmp/specwatch-cp ./cmd/server)
+          (cd apps/worker && npm install && npx playwright install --with-deps chromium && npm run build)
+          (cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://localhost:8080 npm run build && cp -r .next/static .next/standalone/.next/static)
+      - name: Start Postgres, NATS JetStream, and MinIO
+        run: docker compose up -d --wait postgres nats minio
+      - name: Boot Full Stack & Run Layer 5 Real Chromium E2E
+        run: |
+          set -euo pipefail
+          CP_PID=""
+          WORKER_PID=""
+          WEB_PID=""
+          cleanup() {
+            for pid in "$WEB_PID" "$WORKER_PID" "$CP_PID"; do
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" || true; fi
+            done
+          }
+          trap cleanup EXIT
+
+          PORT=8080 \
+          DATABASE_URL="postgres://specwatch:specwatch_dev@127.0.0.1:5434/specwatch?sslmode=disable" \
+          NATS_URL="nats://127.0.0.1:4222" \
+          MINIO_ENDPOINT="127.0.0.1:9000" \
+          MINIO_ACCESS_KEY="specwatch" \
+          MINIO_SECRET_KEY="specwatch_secret" \
+          MINIO_BUCKET="specwatch-artifacts" \
+          MINIO_USE_SSL="false" \
+          INTERNAL_BASE_URL="http://127.0.0.1:8080" \
+          WEBHOOK_HMAC_SECRET="specwatch-dev-hmac-secret" \
+          JWT_SECRET="specwatch-dev-jwt-secret-change-me" \
+          WORKER_TOKEN="specwatch-dev-worker-token" \
+          AUTO_SEED="true" \
+          /tmp/specwatch-cp > /tmp/cp.log 2>&1 &
+          CP_PID=$!
+
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/health && break; sleep 0.5; done
+
+          NATS_URL="nats://127.0.0.1:4222" \
+          CONTROL_PLANE_URL="http://127.0.0.1:8080" \
+          MINIO_ENDPOINT="http://127.0.0.1:9000" \
+          MINIO_ACCESS_KEY="specwatch" \
+          MINIO_SECRET_KEY="specwatch_secret" \
+          MINIO_BUCKET="specwatch-artifacts" \
+          WORKER_TOKEN="specwatch-dev-worker-token" \
+          WORKER_CONCURRENCY=2 \
+          node apps/worker/dist/index.js > /tmp/worker.log 2>&1 &
+          WORKER_PID=$!
+
+          HOSTNAME="127.0.0.1" PORT=3000 \
+          node apps/web/.next/standalone/server.js > /tmp/web.log 2>&1 &
+          WEB_PID=$!
+
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000 >/dev/null && break; sleep 0.5; done
+
+          cd apps/worker && E2E_API_URL=http://localhost:8080 E2E_WEB_URL=http://localhost:3000 npm run test:e2e
+      - name: Tear down infra
+        if: always()
+        run: docker compose down -v

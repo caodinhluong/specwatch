@@ -6,15 +6,37 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"sync"
+	"time"
 
+	"github.com/caodinhluong/specwatch/control-plane/internal/auth"
 	"github.com/caodinhluong/specwatch/control-plane/internal/matrix"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var (
+	flakeMu   sync.Mutex
+	flakeSeen = map[string]int{}
+)
+
 // ServeDemoTarget serves a deterministic SaaS pricing/checkout sandbox page directly
-// from the Go Control Plane so Playwright visual regression & data-driven runs work
-// 100% offline and deterministically (variant=stable vs variant=regression).
+// from the Go Control Plane so Playwright visual regression, Dynamic Region Masking,
+// and Flake Auto-Retry runs work 100% offline and deterministically.
 func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
+	// Deterministic flake simulator: ?flakeKey=abc returns HTTP 500 on 1st request, 200 thereafter
+	if fk := r.URL.Query().Get("flakeKey"); fk != "" {
+		flakeMu.Lock()
+		flakeSeen[fk]++
+		hit := flakeSeen[fk]
+		flakeMu.Unlock()
+		if hit == 1 {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`<!doctype html><html><body><h1>500 Simulated Transient Flake</h1></body></html>`))
+			return
+		}
+	}
+
 	variant := r.URL.Query().Get("variant")
 	if variant == "" {
 		variant = "stable"
@@ -42,7 +64,6 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 	discountText := "No coupon applied"
 	if coupon == "SAVE20" {
 		if variant == "regression" {
-			// Intentional regression: coupon fails to apply & console error fires
 			discountText = "Coupon SAVE20 pending..."
 		} else {
 			finalPrice = basePrice * 0.8
@@ -65,6 +86,9 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 		bannerHTML = `<div class="promo-shift">FLASH SALE OVERFLOW BANNER — LAYOUT SHIFT INJECTED</div>`
 		regressionScript = `<script>console.error("PricingCalcError: coupon discount calculation skipped in variant=regression");</script>`
 	}
+
+	// Dynamic live server timestamp (changing on every render) to showcase Dynamic Region Masking!
+	liveStamp := time.Now().UTC().Format("15:04:05.000 UTC")
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!doctype html>
@@ -110,6 +134,11 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
       font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
       color: %s; background: %s; text-transform: uppercase;
     }
+    .live-clock {
+      font-family: monospace; font-size: 11px; color: #38bdf8;
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 6px;
+      padding: 4px 8px; margin-bottom: 14px; display: inline-block;
+    }
     h1 { font-size: 24px; font-weight: 700; margin-bottom: 6px; }
     .sub { color: #94a3b8; font-size: 13px; margin-bottom: 22px; }
     .price-box {
@@ -135,6 +164,7 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
       <span class="brand">CloudScale Checkout</span>
       <span class="badge" data-testid="plan-badge">%s</span>
     </div>
+    <div class="live-clock" data-testid="live-clock">Session Clock: %s</div>
     <h1 data-testid="plan-title">%s</h1>
     <p class="sub">Deterministic SpecWatch target (variant=%s, coupon=%s)</p>
     <div class="price-box">
@@ -143,7 +173,7 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
     </div>
     <ul class="features">
       <li>✓ Unlimited NATS JetStream test shards</li>
-      <li>✓ Pixel-level visual diffing &amp; MinIO artifacts</li>
+      <li>✓ Dynamic region masking &amp; pixelmatch visual diffing</li>
       <li>✓ Multi-viewport responsive verification</li>
     </ul>
     <button id="pay-btn" class="cta" data-testid="checkout-cta" onclick="document.getElementById('status').textContent='Order Confirmed'">
@@ -159,6 +189,7 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 		ctaColor, ctaOffset,
 		bannerHTML,
 		html.EscapeString(plan),
+		html.EscapeString(liveStamp),
 		html.EscapeString(planLabel),
 		html.EscapeString(variant),
 		html.EscapeString(coupon),
@@ -168,8 +199,42 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
-// SeedDemoSuites inserts deterministic starter suites if none exist yet.
+// SeedDemoUsers ensures the 3 RBAC demo accounts exist idempotently.
+func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool) error {
+	demos := []struct {
+		email string
+		name  string
+		role  auth.Role
+	}{
+		{"owner@specwatch.dev", "Alex Owner", auth.RoleOwner},
+		{"reviewer@specwatch.dev", "Minh QA Reviewer", auth.RoleReviewer},
+		{"viewer@specwatch.dev", "Linh Read-Only", auth.RoleViewer},
+	}
+
+	hash, err := auth.HashPassword("specwatch123")
+	if err != nil {
+		return err
+	}
+	for _, u := range demos {
+		_, err := pool.Exec(ctx, `
+			INSERT INTO users (email, name, password_hash, role)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (email) DO NOTHING`,
+			u.email, u.name, hash, string(u.role),
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SeedDemoSuites inserts deterministic starter suites + demo RBAC users if none exist yet.
 func SeedDemoSuites(ctx context.Context, pool *pgxpool.Pool, internalBaseURL string) error {
+	if err := SeedDemoUsers(ctx, pool); err != nil {
+		return err
+	}
+
 	var count int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM suites`).Scan(&count); err != nil {
 		return err
@@ -213,27 +278,31 @@ func SeedDemoSuites(ctx context.Context, pool *pgxpool.Pool, internalBaseURL str
 		{Name: "mobile", Width: 390, Height: 844},
 	}
 
+	masks := []string{"[data-testid='live-clock']"}
+
 	stepsB, _ := json.Marshal(steps)
 	dataB, _ := json.Marshal(dataset)
 	vpB, _ := json.Marshal(viewports)
+	masksB, _ := json.Marshal(masks)
 
 	_, err := pool.Exec(ctx, `
-		INSERT INTO suites (name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, diff_threshold_pct)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, 0.5)
+		INSERT INTO suites
+			(name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json, diff_threshold_pct, max_retries, webhook_secret)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, 0.5, 1, 'whsec_specwatch_checkout_demo')
 		ON CONFLICT (slug) DO NOTHING`,
 		"Checkout & Pricing Data Matrix",
 		"checkout-pricing-matrix",
-		"Data-driven Playwright + Visual Regression suite targeting the built-in deterministic checkout app across 2 pricing rows x 2 viewports (4 parallel JetStream shards).",
+		"Data-driven Playwright + Visual Regression suite with live-clock dynamic masking across 2 pricing rows x 2 viewports (4 parallel JetStream shards).",
 		internalBaseURL,
 		string(stepsB),
 		string(dataB),
 		string(vpB),
+		string(masksB),
 	)
 	if err != nil {
 		return err
 	}
 
-	// Second suite preconfigured to inject a visual + functional regression on demand
 	regDataset := []matrix.DatasetRow{
 		{
 			Name: "Pro + SAVE20",
@@ -247,16 +316,18 @@ func SeedDemoSuites(ctx context.Context, pool *pgxpool.Pool, internalBaseURL str
 	}
 	regDataB, _ := json.Marshal(regDataset)
 	_, err = pool.Exec(ctx, `
-		INSERT INTO suites (name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, diff_threshold_pct)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, 0.5)
+		INSERT INTO suites
+			(name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json, diff_threshold_pct, max_retries, webhook_secret)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, 0.5, 1, 'whsec_specwatch_enterprise_demo')
 		ON CONFLICT (slug) DO NOTHING`,
 		"Enterprise Responsive Layout Check",
 		"enterprise-responsive-check",
-		"Single-row visual regression probe demonstrating layout-shift pixel diffs and captured browser console errors.",
+		"Single-row visual regression probe demonstrating layout-shift pixel diffs, dynamic region masking, and captured browser console errors.",
 		internalBaseURL,
 		string(stepsB),
 		string(regDataB),
 		string(vpB),
+		string(masksB),
 	)
 	return err
 }

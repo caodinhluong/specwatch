@@ -10,10 +10,29 @@ import (
 )
 
 type Step struct {
-	Action   string `json:"action"` // goto | fill | click | waitForSelector | assertText | assertVisible | screenshot
-	Target   string `json:"target,omitempty"`
-	Value    string `json:"value,omitempty"`
-	Expected string `json:"expected,omitempty"`
+	Action    string `json:"action"` // goto | fill | click | selectOption | hover | press | waitForSelector | waitForTimeout | assertVisible | assertText | assertUrl | assertAttribute | assertCount | injectCss | screenshot
+	Target    string `json:"target,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Expected  string `json:"expected,omitempty"`
+	Attribute string `json:"attribute,omitempty"`
+}
+
+var SupportedActions = map[string]bool{
+	"goto":            true,
+	"fill":            true,
+	"click":           true,
+	"selectOption":    true,
+	"hover":           true,
+	"press":           true,
+	"waitForSelector": true,
+	"waitForTimeout":  true,
+	"assertVisible":   true,
+	"assertText":      true,
+	"assertUrl":       true,
+	"assertAttribute": true,
+	"assertCount":     true,
+	"injectCss":       true,
+	"screenshot":      true,
 }
 
 type DatasetRow struct {
@@ -51,6 +70,20 @@ func Slugify(raw string) string {
 	return s
 }
 
+func SanitizeSelectors(selectors []string) []string {
+	out := make([]string, 0, len(selectors))
+	seen := make(map[string]bool)
+	for _, s := range selectors {
+		t := strings.TrimSpace(s)
+		if t == "" || len(t) > 200 || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out
+}
+
 func Interpolate(template string, vars map[string]string) (string, error) {
 	if !strings.Contains(template, "{{") {
 		return template, nil
@@ -86,6 +119,12 @@ func ExpandMatrix(
 	if len(steps) == 0 {
 		return nil, fmt.Errorf("suite must define at least one step")
 	}
+	for idx, st := range steps {
+		if !SupportedActions[st.Action] {
+			return nil, fmt.Errorf("step %d uses unsupported action %q", idx+1, st.Action)
+		}
+	}
+
 	rows := dataset
 	if len(rows) == 0 {
 		rows = []DatasetRow{{Name: "default", Vars: map[string]string{}}}
@@ -128,11 +167,16 @@ func ExpandMatrix(
 				if err != nil {
 					return nil, fmt.Errorf("row %q step %d expected: %w", rowName, sIdx+1, err)
 				}
+				attr, err := Interpolate(st.Attribute, mergedVars)
+				if err != nil {
+					return nil, fmt.Errorf("row %q step %d attribute: %w", rowName, sIdx+1, err)
+				}
 				expandedSteps = append(expandedSteps, Step{
-					Action:   st.Action,
-					Target:   target,
-					Value:    value,
-					Expected: expected,
+					Action:    st.Action,
+					Target:    target,
+					Value:     value,
+					Expected:  expected,
+					Attribute: attr,
 				})
 			}
 

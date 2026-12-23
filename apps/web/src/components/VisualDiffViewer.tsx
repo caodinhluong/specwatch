@@ -3,41 +3,52 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  Blend,
   CheckCircle2,
   Columns2,
   Eye,
+  Gauge,
   Layers,
   Monitor,
+  ScanLine,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   X,
   XCircle,
 } from 'lucide-react';
-import { api, artifactUrl, type JobExecution } from '@/lib/api';
+import { api, artifactUrl, canRole, type JobExecution, type UserRole } from '@/lib/api';
 
-type ViewMode = 'slider' | 'side-by-side' | 'diff';
+type ViewMode = 'slider' | 'onion' | 'side-by-side' | 'diff';
 
 interface Props {
   job: JobExecution | null;
+  userRole?: UserRole;
   onClose: () => void;
   onApproved: () => void;
 }
 
-export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
+export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) {
   const [mode, setMode] = useState<ViewMode>('slider');
   const [sliderPct, setSliderPct] = useState(50);
+  const [onionOpacity, setOnionOpacity] = useState(50);
+  const [showMasks, setShowMasks] = useState(true);
   const [approving, setApproving] = useState(false);
 
   if (!job) return null;
 
-  const baseSrc = artifactUrl(job.baselineS3Key);
-  const actualSrc = artifactUrl(job.actualS3Key);
-  const diffSrc = artifactUrl(job.diffS3Key);
+  const canReview = canRole(userRole, 'reviewer');
+  const baseSrc = artifactUrl(job.baselineS3Key, job.id);
+  const actualSrc = artifactUrl(job.actualS3Key, job.id);
+  const diffSrc = artifactUrl(job.diffS3Key, job.id);
+  const masks = job.maskedBoxes || [];
+  const vitals = job.metrics || {};
 
   const handleApprove = async () => {
+    if (!canReview) return;
     setApproving(true);
     try {
-      await api.approveBaseline(job.id);
+      await api.approveBaseline(job.id, 'Approved via Visual Diff Inspector');
       onApproved();
     } finally {
       setApproving(false);
@@ -56,8 +67,13 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
                 <Monitor className="h-3 w-3" /> {job.viewportWidth}x{job.viewportHeight}
               </span>
               <span className="font-mono text-[11px] text-slate-400">
-                {job.durationMs}ms · {job.workerId || 'worker'}
+                {job.durationMs}ms · {job.workerId || 'worker'} · attempt {job.attemptCount || 1}
               </span>
+              {job.isFlaky && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-500/20 border border-amber-500/40 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                  <Sparkles className="h-3 w-3" /> FLAKY (passed on retry)
+                </span>
+              )}
             </div>
             <h2 className="mt-1 text-base font-semibold text-white">
               {job.rowName} — Visual &amp; Assertion Inspector
@@ -68,16 +84,18 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
             {job.actualS3Key && (job.status === 'visual_diff' || job.diffRatioPct > 0) && (
               <button
                 type="button"
-                disabled={approving}
+                disabled={approving || !canReview}
+                title={canReview ? 'Promote actual screenshot to new canonical baseline' : 'Viewer role cannot approve baselines'}
                 onClick={() => void handleApprove()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                {approving ? 'Promoting Baseline...' : 'Approve as New Baseline'}
+                {approving ? 'Promoting...' : 'Approve as New Baseline'}
               </button>
             )}
             <button
               type="button"
+              aria-label="Close visual inspector"
               onClick={onClose}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
             >
@@ -87,12 +105,13 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {/* Diff Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/60 px-4 py-3">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {[
                 { id: 'slider', label: 'Split Slider', icon: SlidersHorizontal },
+                { id: 'onion', label: 'Onion Skin', icon: Blend },
                 { id: 'side-by-side', label: 'Side-by-Side', icon: Columns2 },
                 { id: 'diff', label: 'Diff Heatmap', icon: Layers },
               ].map((m) => {
@@ -114,11 +133,26 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
                   </button>
                 );
               })}
+
+              {masks.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowMasks((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs ${
+                    showMasks
+                      ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
+                      : 'border-slate-700 text-slate-400'
+                  }`}
+                >
+                  <ScanLine className="h-3.5 w-3.5" />
+                  Masks ({masks.length})
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-4 font-mono text-xs">
               <span className="text-slate-400">
-                Changed pixels:{' '}
+                Changed:{' '}
                 <strong className={job.diffPixels > 0 ? 'text-rose-400' : 'text-emerald-400'}>
                   {job.diffPixels.toLocaleString()}
                 </strong>{' '}
@@ -136,6 +170,19 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
             </div>
           </div>
 
+          {/* Web Vitals Telemetry Strip */}
+          {(vitals.loadMs || vitals.domContentLoadedMs || vitals.ttfbMs) ? (
+            <div className="flex flex-wrap items-center gap-4 rounded-xl border border-slate-800/80 bg-slate-900/40 px-4 py-2.5 text-xs font-mono">
+              <span className="inline-flex items-center gap-1.5 text-slate-400 font-sans font-semibold">
+                <Gauge className="h-3.5 w-3.5 text-emerald-400" /> Web Vitals
+              </span>
+              <span className="text-slate-300">TTFB: {vitals.ttfbMs ?? 0}ms</span>
+              <span className="text-slate-300">DCL: {vitals.domContentLoadedMs ?? 0}ms</span>
+              <span className="text-emerald-300">Load: {vitals.loadMs ?? 0}ms</span>
+              <span className="text-slate-400">Resources: {vitals.resourceCount ?? 0}</span>
+            </div>
+          ) : null}
+
           {/* Visual Inspection Canvas */}
           {actualSrc ? (
             <div className="rounded-xl border border-slate-800 bg-slate-900/40 p-4">
@@ -144,6 +191,7 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
                   <div className="flex items-center justify-between text-xs text-slate-400">
                     <span>Left: Baseline ({sliderPct}%)</span>
                     <input
+                      aria-label="Split slider position"
                       type="range"
                       min={0}
                       max={100}
@@ -155,19 +203,43 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
                   </div>
 
                   <div className="relative mx-auto w-full max-w-4xl overflow-hidden rounded-lg border border-slate-700 bg-slate-950 select-none">
-                    {/* Bottom layer: Actual */}
                     <img src={actualSrc} alt="Actual screenshot" className="block w-full h-auto" />
-                    {/* Top clipped layer: Baseline */}
                     <div
                       className="pointer-events-none absolute inset-0 overflow-hidden"
                       style={{ clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}
                     >
                       <img src={baseSrc} alt="Baseline screenshot" className="block w-full h-auto" />
                     </div>
-                    {/* Divider line */}
                     <div
                       className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.8)]"
                       style={{ left: `${sliderPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {mode === 'onion' && baseSrc && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between text-xs text-slate-400">
+                    <span>Baseline (0%)</span>
+                    <input
+                      aria-label="Onion skin opacity"
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={onionOpacity}
+                      onChange={(e) => setOnionOpacity(Number(e.target.value))}
+                      className="w-64 accent-emerald-400"
+                    />
+                    <span>Actual Blend ({onionOpacity}%)</span>
+                  </div>
+                  <div className="relative mx-auto w-full max-w-4xl overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
+                    <img src={baseSrc} alt="Baseline layer" className="block w-full h-auto" />
+                    <img
+                      src={actualSrc}
+                      alt="Actual overlay"
+                      className="pointer-events-none absolute inset-0 block w-full h-auto"
+                      style={{ opacity: onionOpacity / 100 }}
                     />
                   </div>
                 </div>
@@ -206,13 +278,24 @@ export function VisualDiffViewer({ job, onClose, onApproved }: Props) {
                 <div className="mx-auto max-w-4xl space-y-2">
                   <div className="flex items-center gap-2 text-xs text-rose-300">
                     <Eye className="h-3.5 w-3.5" />
-                    Highlighted rose pixels indicate exact visual mutations computed by pixelmatch
+                    Highlighted rose pixels indicate exact visual mutations outside masked regions
                   </div>
                   {diffSrc ? (
                     <img src={diffSrc} alt="Pixel diff heatmap" className="w-full rounded-lg border border-rose-500/40" />
                   ) : (
                     <img src={actualSrc} alt="Actual screenshot" className="w-full rounded-lg border border-slate-700" />
                   )}
+                </div>
+              )}
+
+              {showMasks && masks.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-mono text-cyan-300">
+                  <span>Masked dynamic regions excluded from diff:</span>
+                  {masks.map((m, idx) => (
+                    <span key={idx} className="rounded bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5">
+                      {m.selector || 'box'} ({m.width}×{m.height} @ {m.x},{m.y})
+                    </span>
+                  ))}
                 </div>
               )}
             </div>

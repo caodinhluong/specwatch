@@ -1,13 +1,14 @@
 import type { Browser } from 'playwright';
 import { PNG } from 'pngjs';
 import type { ArtifactStorage } from './s3.js';
-import { comparePngBuffers } from './visual.js';
+import { comparePngBuffers, type MaskBox } from './visual.js';
 
 export interface StepDef {
   action: string;
   target?: string;
   value?: string;
   expected?: string;
+  attribute?: string;
 }
 
 export interface JobMessage {
@@ -19,6 +20,8 @@ export interface JobMessage {
   rowVars: Record<string, string>;
   viewport: { name: string; width: number; height: number };
   steps: StepDef[];
+  maskSelectors?: string[];
+  maxRetries?: number;
   baselineS3Key: string;
   diffThresholdPct: number;
 }
@@ -34,12 +37,24 @@ export interface AssertionRecord {
   error?: string;
 }
 
+export interface WebVitalsMetrics {
+  ttfbMs: number;
+  domContentLoadedMs: number;
+  loadMs: number;
+  resourceCount: number;
+  slowRequestsCount: number;
+}
+
 export interface JobExecutionReport {
   status: 'passed' | 'failed' | 'visual_diff';
   durationMs: number;
+  attemptCount: number;
+  isFlaky: boolean;
   assertions: AssertionRecord[];
   consoleErrors: Array<{ type: string; text: string }>;
   networkErrors: Array<{ url: string; status: number }>;
+  metrics: WebVitalsMetrics;
+  maskedBoxes: MaskBox[];
   baselineS3Key: string;
   actualS3Key: string;
   diffS3Key: string;
@@ -53,16 +68,24 @@ export interface JobExecutionReport {
   height: number;
 }
 
-export async function executePlaywrightShard(
+async function runSingleAttempt(
   browser: Browser,
   storage: ArtifactStorage,
   workerId: string,
   job: JobMessage,
-): Promise<JobExecutionReport> {
+): Promise<Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'>> {
   const started = Date.now();
   const assertions: AssertionRecord[] = [];
   const consoleErrors: Array<{ type: string; text: string }> = [];
   const networkErrors: Array<{ url: string; status: number }> = [];
+  let maskedBoxes: MaskBox[] = [];
+  let metrics: WebVitalsMetrics = {
+    ttfbMs: 0,
+    domContentLoadedMs: 0,
+    loadMs: 0,
+    resourceCount: 0,
+    slowRequestsCount: 0,
+  };
 
   const context = await browser.newContext({
     viewport: {
@@ -87,6 +110,31 @@ export async function executePlaywrightShard(
     }
   });
 
+  const collectMaskBoxes = async (): Promise<MaskBox[]> => {
+    const boxes: MaskBox[] = [];
+    for (const selector of job.maskSelectors || []) {
+      try {
+        const locs = page.locator(selector);
+        const count = await locs.count();
+        for (let i = 0; i < Math.min(count, 10); i++) {
+          const box = await locs.nth(i).boundingBox();
+          if (box && box.width > 0 && box.height > 0) {
+            boxes.push({
+              x: Math.round(box.x),
+              y: Math.round(box.y),
+              width: Math.round(box.width),
+              height: Math.round(box.height),
+              selector,
+            });
+          }
+        }
+      } catch {
+        // Ignore missing optional mask targets
+      }
+    }
+    return boxes;
+  };
+
   let functionalFailed = false;
   let errorMessage = '';
   let screenshotBuf: Buffer | null = null;
@@ -100,7 +148,10 @@ export async function executePlaywrightShard(
       try {
         switch (step.action) {
           case 'goto': {
-            await page.goto(target, { waitUntil: 'networkidle', timeout: 20_000 });
+            const resp = await page.goto(target, { waitUntil: 'networkidle', timeout: 20_000 });
+            if (resp && resp.status() >= 500) {
+              throw new Error(`Navigation returned HTTP ${resp.status()}`);
+            }
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -132,12 +183,68 @@ export async function executePlaywrightShard(
             });
             break;
           }
+          case 'selectOption': {
+            await page.locator(target).first().selectOption(step.value || '', { timeout: 10_000 });
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target,
+              passed: true,
+              durationMs: Date.now() - stepStart,
+            });
+            break;
+          }
+          case 'hover': {
+            await page.locator(target).first().hover({ timeout: 10_000 });
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target,
+              passed: true,
+              durationMs: Date.now() - stepStart,
+            });
+            break;
+          }
+          case 'press': {
+            await page.locator(target).first().press(step.value || 'Enter', { timeout: 10_000 });
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target,
+              passed: true,
+              durationMs: Date.now() - stepStart,
+            });
+            break;
+          }
           case 'waitForSelector': {
             await page.waitForSelector(target, { timeout: 10_000 });
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
               target,
+              passed: true,
+              durationMs: Date.now() - stepStart,
+            });
+            break;
+          }
+          case 'waitForTimeout': {
+            const ms = Math.min(5000, Math.max(50, Number(step.value || 250)));
+            await page.waitForTimeout(ms);
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target: `${ms}ms`,
+              passed: true,
+              durationMs: Date.now() - stepStart,
+            });
+            break;
+          }
+          case 'injectCss': {
+            await page.addStyleTag({ content: step.value || '' });
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target: 'style-tag',
               passed: true,
               durationMs: Date.now() - stepStart,
             });
@@ -171,11 +278,74 @@ export async function executePlaywrightShard(
             });
             if (!ok) {
               functionalFailed = true;
-              errorMessage = errorMessage || `Step ${idx + 1} assertText failed: expected "${expected}", got "${raw}"`;
+              errorMessage =
+                errorMessage || `Step ${idx + 1} assertText failed: expected "${expected}", got "${raw}"`;
+            }
+            break;
+          }
+          case 'assertUrl': {
+            const actualUrl = page.url();
+            const expected = (step.expected || '').trim();
+            const ok = actualUrl.includes(expected);
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target: actualUrl,
+              expected,
+              actual: actualUrl,
+              passed: ok,
+              durationMs: Date.now() - stepStart,
+              error: ok ? undefined : `Expected URL containing "${expected}", got "${actualUrl}"`,
+            });
+            if (!ok) {
+              functionalFailed = true;
+              errorMessage = errorMessage || `Step ${idx + 1} assertUrl failed`;
+            }
+            break;
+          }
+          case 'assertAttribute': {
+            const attrName = step.attribute || 'data-state';
+            const actualAttr = (await page.locator(target).first().getAttribute(attrName)) ?? '';
+            const expected = (step.expected || '').trim();
+            const ok = actualAttr.includes(expected);
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target: `${target}[${attrName}]`,
+              expected,
+              actual: actualAttr,
+              passed: ok,
+              durationMs: Date.now() - stepStart,
+              error: ok ? undefined : `Attribute ${attrName}: expected "${expected}", got "${actualAttr}"`,
+            });
+            if (!ok) {
+              functionalFailed = true;
+              errorMessage = errorMessage || `Step ${idx + 1} assertAttribute failed`;
+            }
+            break;
+          }
+          case 'assertCount': {
+            const count = await page.locator(target).count();
+            const expected = Number(step.expected || 1);
+            const ok = count === expected;
+            assertions.push({
+              stepIndex: idx + 1,
+              action: step.action,
+              target,
+              expected: String(expected),
+              actual: String(count),
+              passed: ok,
+              durationMs: Date.now() - stepStart,
+              error: ok ? undefined : `Expected ${expected} elements matching ${target}, found ${count}`,
+            });
+            if (!ok) {
+              functionalFailed = true;
+              errorMessage = errorMessage || `Step ${idx + 1} assertCount failed`;
             }
             break;
           }
           case 'screenshot': {
+            maskedBoxes = await collectMaskBoxes();
             screenshotBuf = await page.screenshot({ fullPage: true, type: 'png' });
             assertions.push({
               stepIndex: idx + 1,
@@ -205,7 +375,28 @@ export async function executePlaywrightShard(
       }
     }
 
+    // Collect Web Vitals navigation & resource telemetry
+    metrics = await page
+      .evaluate(() => {
+        const perf = (globalThis as unknown as {
+          performance: {
+            getEntriesByType: (t: string) => Array<Record<string, number>>;
+          };
+        }).performance;
+        const nav = perf.getEntriesByType('navigation')[0];
+        const resources = perf.getEntriesByType('resource');
+        return {
+          ttfbMs: nav ? Math.max(0, Math.round((nav.responseStart || 0) - (nav.requestStart || 0))) : 0,
+          domContentLoadedMs: nav ? Math.max(0, Math.round(nav.domContentLoadedEventEnd || 0)) : 0,
+          loadMs: nav ? Math.max(0, Math.round(nav.loadEventEnd || 0)) : 0,
+          resourceCount: resources.length,
+          slowRequestsCount: resources.filter((r) => (r.duration || 0) > 1000).length,
+        };
+      })
+      .catch(() => metrics);
+
     if (!screenshotBuf) {
+      maskedBoxes = await collectMaskBoxes();
       screenshotBuf = await page.screenshot({ fullPage: true, type: 'png' }).catch(() => null);
     }
   } finally {
@@ -232,7 +423,6 @@ export async function executePlaywrightShard(
     await storage.putBuffer(actualS3Key, screenshotBuf, 'image/png');
 
     if (!baselineS3Key) {
-      // First run for this shard -> bootstrap canonical baseline automatically
       baselineS3Key = `baselines/${job.suiteId}/${job.shardKey}.png`;
       await storage.putBuffer(baselineS3Key, screenshotBuf, 'image/png');
       baselineBootstrapped = true;
@@ -240,7 +430,7 @@ export async function executePlaywrightShard(
     } else {
       try {
         const baseBuf = await storage.getBuffer(baselineS3Key);
-        const diff = comparePngBuffers(baseBuf, screenshotBuf);
+        const diff = comparePngBuffers(baseBuf, screenshotBuf, 0.12, maskedBoxes);
         diffPixels = diff.diffPixels;
         totalPixels = diff.totalPixels;
         diffRatioPct = diff.diffRatioPct;
@@ -272,6 +462,8 @@ export async function executePlaywrightShard(
     assertions,
     consoleErrors,
     networkErrors,
+    metrics,
+    maskedBoxes,
     baselineS3Key,
     actualS3Key,
     diffS3Key,
@@ -283,5 +475,41 @@ export async function executePlaywrightShard(
     baselineBootstrapped,
     width,
     height,
+  };
+}
+
+/**
+ * Executes a sharded Playwright job with automatic flake retry loop.
+ * If an initial attempt fails and a retry succeeds, marks `isFlaky: true`.
+ */
+export async function executePlaywrightShard(
+  browser: Browser,
+  storage: ArtifactStorage,
+  workerId: string,
+  job: JobMessage,
+): Promise<JobExecutionReport> {
+  const maxAttempts = 1 + Math.min(3, Math.max(0, job.maxRetries ?? 0));
+  let lastReport: Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'> | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    lastReport = await runSingleAttempt(browser, storage, workerId, job);
+    if (lastReport.status === 'passed') {
+      return {
+        ...lastReport,
+        attemptCount: attempt,
+        isFlaky: attempt > 1,
+      };
+    }
+    if (attempt < maxAttempts) {
+      console.log(
+        `[specwatch-worker] Shard ${job.shardKey} attempt ${attempt}/${maxAttempts} ended with ${lastReport.status}; retrying...`,
+      );
+    }
+  }
+
+  return {
+    ...lastReport!,
+    attemptCount: maxAttempts,
+    isFlaky: false,
   };
 }

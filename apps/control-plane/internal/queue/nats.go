@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	StreamName   = "SPECWATCH_JOBS"
-	SubjectName  = "specwatch.jobs.execute"
-	ConsumerName = "specwatch-playwright-workers"
+	StreamName    = "SPECWATCH_JOBS"
+	SubjectName   = "specwatch.jobs.execute"
+	ConsumerName  = "specwatch-playwright-workers"
+	EventsSubject = "specwatch.events"
 )
 
 type JobMessage struct {
@@ -27,8 +28,19 @@ type JobMessage struct {
 	RowVars          map[string]string `json:"rowVars"`
 	Viewport         matrix.Viewport   `json:"viewport"`
 	Steps            []matrix.Step     `json:"steps"`
+	MaskSelectors    []string          `json:"maskSelectors"`
+	MaxRetries       int               `json:"maxRetries"`
 	BaselineS3Key    string            `json:"baselineS3Key"`
 	DiffThresholdPct float64           `json:"diffThresholdPct"`
+}
+
+type LiveEvent struct {
+	Type      string         `json:"type"`
+	RunID     string         `json:"runId,omitempty"`
+	SuiteID   string         `json:"suiteId,omitempty"`
+	JobID     string         `json:"jobId,omitempty"`
+	Timestamp string         `json:"timestamp"`
+	Data      map[string]any `json:"data,omitempty"`
 }
 
 type Broker struct {
@@ -53,11 +65,12 @@ func Connect(ctx context.Context, natsURL string) (*Broker, error) {
 	}
 
 	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name:      StreamName,
-		Subjects:  []string{SubjectName},
-		Retention: jetstream.WorkQueuePolicy,
-		Storage:   jetstream.FileStorage,
-		MaxAge:    24 * time.Hour,
+		Name:       StreamName,
+		Subjects:   []string{SubjectName},
+		Retention:  jetstream.WorkQueuePolicy,
+		Storage:    jetstream.FileStorage,
+		MaxAge:     24 * time.Hour,
+		Duplicates: 2 * time.Minute,
 	})
 	if err != nil {
 		nc.Close()
@@ -86,6 +99,29 @@ func (b *Broker) PublishJob(ctx context.Context, msg JobMessage) error {
 	}
 	_, err = b.JS.Publish(ctx, SubjectName, payload, jetstream.WithMsgID(msg.JobID))
 	return err
+}
+
+func (b *Broker) PublishEvent(ev LiveEvent) {
+	if b == nil || b.Conn == nil {
+		return
+	}
+	if ev.Timestamp == "" {
+		ev.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	_ = b.Conn.Publish(EventsSubject, raw)
+}
+
+func (b *Broker) SubscribeEvents(handler func(ev LiveEvent)) (*nats.Subscription, error) {
+	return b.Conn.Subscribe(EventsSubject, func(m *nats.Msg) {
+		var ev LiveEvent
+		if json.Unmarshal(m.Data, &ev) == nil {
+			handler(ev)
+		}
+	})
 }
 
 func (b *Broker) StreamStats(ctx context.Context) (map[string]any, error) {
