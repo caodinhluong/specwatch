@@ -14,8 +14,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+      - name: Check formatting and module files
+        working-directory: apps/control-plane
+        run: |
+          test -z "$(gofmt -l cmd internal/api internal/auth internal/config internal/db internal/demo internal/matrix internal/netguard internal/queue internal/storage internal/webhook)"
+          go mod tidy -diff
+          go vet -tags=integration ./...
       - name: Start Postgres, NATS JetStream, and MinIO
-        run: docker compose up -d --wait postgres nats minio
+        run: make infra-up
       - name: Run Layer 1 Unit + Layer 3 Integration + Layer 4 Concurrency Stress (-race)
         working-directory: apps/control-plane
         env:
@@ -44,23 +50,24 @@ jobs:
       - name: Install dependencies & Chromium
         working-directory: apps/worker
         run: |
-          npm install
+          npm ci
           npx playwright install --with-deps chromium
-      - name: Typecheck, build & Layer 1 visual/masking unit tests
+      - name: Typecheck, build & Layer 1 unit tests (visual diff, egress policy, job lifecycle, config)
         working-directory: apps/worker
         run: |
           npm run typecheck
           npm run build
           npm test
-      - name: Start MinIO for Layer 3b Chromium Integration
-        run: docker compose up -d --wait minio
-      - name: Run Layer 3b Real Chromium + Real MinIO Dynamic Masking & Flake Retry
+      - name: Start MinIO and NATS for the Layer 3b/3c integration tests
+        run: make env && docker compose up -d --wait minio nats
+      - name: Run Layer 3b Real Chromium + MinIO (masking, fail-closed compare, egress proxy) and 3c Real NATS (pull loop)
         working-directory: apps/worker
         env:
           MINIO_ENDPOINT: http://127.0.0.1:9000
           MINIO_ACCESS_KEY: specwatch
           MINIO_SECRET_KEY: specwatch_secret
           MINIO_BUCKET: specwatch-artifacts
+          NATS_URL: nats://127.0.0.1:4222
         run: npm run test:int
       - name: Tear down infra
         if: always()
@@ -77,7 +84,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+      - run: npm ci
       - run: npm test
       - run: npm run typecheck
       - run: NEXT_PUBLIC_API_URL=http://localhost:8080 npm run build
@@ -97,10 +104,10 @@ jobs:
       - name: Build Control Plane, Worker, and Dashboard
         run: |
           (cd apps/control-plane && CGO_ENABLED=0 go build -o /tmp/specwatch-cp ./cmd/server)
-          (cd apps/worker && npm install && npx playwright install --with-deps chromium && npm run build)
-          (cd apps/web && npm install && NEXT_PUBLIC_API_URL=http://localhost:8080 npm run build && cp -r .next/static .next/standalone/.next/static)
+          (cd apps/worker && npm ci && npx playwright install --with-deps chromium && npm run build)
+          (cd apps/web && npm ci && NEXT_PUBLIC_API_URL=http://localhost:8080 npm run build && cp -r .next/static .next/standalone/.next/static)
       - name: Start Postgres, NATS JetStream, and MinIO
-        run: docker compose up -d --wait postgres nats minio
+        run: make infra-up
       - name: Boot Full Stack & Run Layer 5 Real Chromium E2E
         run: |
           set -euo pipefail
@@ -114,6 +121,14 @@ jobs:
           }
           trap cleanup EXIT
 
+          # Throw-away secrets for this job only; the services refuse to start without them.
+          export JWT_SECRET="$(openssl rand -hex 32)"
+          export WORKER_TOKEN="$(openssl rand -hex 24)"
+          export WEBHOOK_HMAC_SECRET="$(openssl rand -hex 24)"
+          # The demo target is served by the control plane on loopback, and the dashboard's suite builder
+          # defaults to http://localhost:8080: both must be allow-listed for the worker and the control plane.
+          export ALLOWED_TARGET_HOSTS="127.0.0.1:8080,localhost:8080"
+
           PORT=8080 \
           DATABASE_URL="postgres://specwatch:specwatch_dev@127.0.0.1:5434/specwatch?sslmode=disable" \
           NATS_URL="nats://127.0.0.1:4222" \
@@ -123,9 +138,6 @@ jobs:
           MINIO_BUCKET="specwatch-artifacts" \
           MINIO_USE_SSL="false" \
           INTERNAL_BASE_URL="http://127.0.0.1:8080" \
-          WEBHOOK_HMAC_SECRET="specwatch-dev-hmac-secret" \
-          JWT_SECRET="specwatch-dev-jwt-secret-change-me" \
-          WORKER_TOKEN="specwatch-dev-worker-token" \
           AUTO_SEED="true" \
           /tmp/specwatch-cp > /tmp/cp.log 2>&1 &
           CP_PID=$!
@@ -138,7 +150,6 @@ jobs:
           MINIO_ACCESS_KEY="specwatch" \
           MINIO_SECRET_KEY="specwatch_secret" \
           MINIO_BUCKET="specwatch-artifacts" \
-          WORKER_TOKEN="specwatch-dev-worker-token" \
           WORKER_CONCURRENCY=2 \
           node apps/worker/dist/index.js > /tmp/worker.log 2>&1 &
           WORKER_PID=$!
@@ -150,6 +161,24 @@ jobs:
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000 >/dev/null && break; sleep 0.5; done
 
           cd apps/worker && E2E_API_URL=http://localhost:8080 E2E_WEB_URL=http://localhost:3000 npm run test:e2e
+      - name: Show service logs on failure
+        if: failure()
+        run: tail -n 200 /tmp/cp.log /tmp/worker.log /tmp/web.log || true
       - name: Tear down infra
         if: always()
         run: docker compose down -v
+
+  docker-images:
+    name: Docker images build from lockfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Playwright client, lockfile and worker image must be the same release
+        run: |
+          pkg=$(node -p "require('./apps/worker/package.json').dependencies.playwright")
+          lock=$(node -p "require('./apps/worker/package-lock.json').packages['node_modules/playwright'].version")
+          image=$(sed -n 's|^FROM mcr.microsoft.com/playwright:v\([0-9.]*\)-.*|\1|p' apps/worker/Dockerfile)
+          echo "package.json=$pkg lockfile=$lock image=$image"
+          test "$pkg" = "$lock" && test "$lock" = "$image"
+      - name: Build all images
+        run: make env && docker compose build
