@@ -150,13 +150,15 @@ func UserFromContext(ctx context.Context) *Claims {
 	return nil
 }
 
-func extractBearer(r *http.Request) string {
+func extractBearer(r *http.Request, allowQuery bool) string {
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		return strings.TrimSpace(authz[7:])
 	}
-	if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
-		return q
+	if allowQuery {
+		if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
+			return q
+		}
 	}
 	return ""
 }
@@ -167,10 +169,21 @@ func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+// RequireAuth accepts the access token from the Authorization header only.
 func RequireAuth(jwtSecret string) func(http.Handler) http.Handler {
+	return requireAuth(jwtSecret, false)
+}
+
+// RequireAuthAllowQueryToken additionally accepts ?token=. It exists for the SSE endpoint alone, because
+// EventSource cannot set headers; on every other route a token in the URL would leak into access logs.
+func RequireAuthAllowQueryToken(jwtSecret string) func(http.Handler) http.Handler {
+	return requireAuth(jwtSecret, true)
+}
+
+func requireAuth(jwtSecret string, allowQuery bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tok := extractBearer(r)
+			tok := extractBearer(r, allowQuery)
 			if tok == "" {
 				writeAuthError(w, http.StatusUnauthorized, "missing authorization token")
 				return
@@ -206,7 +219,8 @@ func RequireWorkerToken(expected string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if expected == "" {
-				next.ServeHTTP(w, r)
+				// Fail closed: an unset token must never mean "no authentication".
+				writeAuthError(w, http.StatusServiceUnavailable, "worker token is not configured")
 				return
 			}
 			provided := strings.TrimSpace(r.Header.Get("X-Worker-Token"))

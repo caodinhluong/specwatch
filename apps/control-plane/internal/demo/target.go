@@ -2,6 +2,8 @@ package demo
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -13,6 +15,8 @@ import (
 	"github.com/caodinhluong/specwatch/control-plane/internal/matrix"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+const maxFlakeKeys = 4096
 
 var (
 	flakeMu   sync.Mutex
@@ -26,6 +30,11 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 	// Deterministic flake simulator: ?flakeKey=abc returns HTTP 500 on 1st request, 200 thereafter
 	if fk := r.URL.Query().Get("flakeKey"); fk != "" {
 		flakeMu.Lock()
+		if len(flakeSeen) >= maxFlakeKeys {
+			// Unbounded growth here was a trivial memory-exhaustion vector; forgetting old keys only means
+			// a very old flake key fails once more.
+			flakeSeen = map[string]int{}
+		}
 		flakeSeen[fk]++
 		hit := flakeSeen[fk]
 		flakeMu.Unlock()
@@ -199,27 +208,42 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 	)
 }
 
-// SeedDemoUsers ensures the 3 RBAC demo accounts exist idempotently.
-func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool) error {
-	demos := []struct {
-		email string
-		name  string
-		role  auth.Role
-	}{
-		{"owner@specwatch.dev", "Alex Owner", auth.RoleOwner},
-		{"reviewer@specwatch.dev", "Minh QA Reviewer", auth.RoleReviewer},
-		{"viewer@specwatch.dev", "Linh Read-Only", auth.RoleViewer},
-	}
+var demoAccounts = []struct {
+	email string
+	name  string
+	role  auth.Role
+}{
+	{"owner@specwatch.dev", "Alex Owner", auth.RoleOwner},
+	{"reviewer@specwatch.dev", "Minh QA Reviewer", auth.RoleReviewer},
+	{"viewer@specwatch.dev", "Linh Read-Only", auth.RoleViewer},
+}
 
-	hash, err := auth.HashPassword("specwatch123")
+// AccountEmail returns the seeded demo account for a role.
+func AccountEmail(role auth.Role) (string, bool) {
+	for _, a := range demoAccounts {
+		if a.role == role {
+			return a.email, true
+		}
+	}
+	return "", false
+}
+
+// SeedDemoUsers ensures the 3 RBAC demo accounts exist idempotently, with the given password. The server
+// passes a random one (demo sign-in goes through POST /v1/auth/demo-login, which needs no password); tests
+// pass a password of their own. No shared demo password lives in the source any more.
+func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool, password string) error {
+	if len(password) < 12 {
+		return fmt.Errorf("demo password must be at least 12 characters")
+	}
+	hash, err := auth.HashPassword(password)
 	if err != nil {
 		return err
 	}
-	for _, u := range demos {
+	for _, u := range demoAccounts {
 		_, err := pool.Exec(ctx, `
 			INSERT INTO users (email, name, password_hash, role)
 			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (email) DO NOTHING`,
+			ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = EXCLUDED.role`,
 			u.email, u.name, hash, string(u.role),
 		)
 		if err != nil {
@@ -229,12 +253,17 @@ func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// SeedDemoSuites inserts deterministic starter suites + demo RBAC users if none exist yet.
-func SeedDemoSuites(ctx context.Context, pool *pgxpool.Pool, internalBaseURL string) error {
-	if err := SeedDemoUsers(ctx, pool); err != nil {
-		return err
+// RandomPassword returns 32 hex characters from crypto/rand.
+func RandomPassword() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
+	return hex.EncodeToString(b), nil
+}
 
+// SeedDemoSuites inserts the deterministic starter suites if no suite exists yet.
+func SeedDemoSuites(ctx context.Context, pool *pgxpool.Pool, internalBaseURL string) error {
 	var count int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM suites`).Scan(&count); err != nil {
 		return err

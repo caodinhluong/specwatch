@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -11,57 +13,104 @@ import (
 	"github.com/caodinhluong/specwatch/control-plane/internal/auth"
 	"github.com/caodinhluong/specwatch/control-plane/internal/config"
 	"github.com/caodinhluong/specwatch/control-plane/internal/demo"
+	"github.com/caodinhluong/specwatch/control-plane/internal/netguard"
 	"github.com/caodinhluong/specwatch/control-plane/internal/queue"
 	"github.com/caodinhluong/specwatch/control-plane/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Server struct {
-	Pool       *pgxpool.Pool
-	Broker     *queue.Broker
-	Store      *storage.Store
-	Cfg        config.Config
+	Pool   *pgxpool.Pool
+	Broker *queue.Broker
+	Store  *storage.Store
+	Cfg    config.Config
+	// Guard decides which hosts suite targets and webhooks may reach. A nil Guard is the strict policy
+	// (public http/https destinations only).
+	Guard *netguard.Policy
+	// HTTPClient delivers outgoing webhooks. When nil, a client derived from Guard is used.
 	HTTPClient *http.Client
 }
 
+var strictGuard = netguard.NewPolicy(nil)
+
+func (s *Server) guard() *netguard.Policy {
+	if s.Guard != nil {
+		return s.Guard
+	}
+	return strictGuard
+}
+
+func (s *Server) webhookClient() *http.Client {
+	if s.HTTPClient != nil {
+		return s.HTTPClient
+	}
+	return s.guard().HTTPClient(8 * time.Second)
+}
+
+// maxBodyBytes caps every request body. Job reports are the largest legitimate payload and stay far below it.
+const maxBodyBytes = 2 << 20
+
 func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
-	r.Use(corsMiddleware)
+	r.Use(corsMiddleware(s.Cfg.AllowedOrigins))
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+			next.ServeHTTP(w, r)
+		})
+	})
 
 	r.Get("/health", s.handleHealth)
-	r.Get("/demo-target", demo.ServeDemoTarget)
+	if s.Cfg.AutoSeed {
+		// The sandbox page and the passwordless demo login exist only in demo mode.
+		r.Get("/demo-target", demo.ServeDemoTarget)
+	}
 
 	r.Route("/v1", func(r chi.Router) {
 		// Public auth endpoints
 		r.Post("/auth/register", s.handleRegister)
 		r.Post("/auth/login", s.handleLogin)
 		r.Post("/auth/refresh", s.handleRefresh)
+		if s.Cfg.AutoSeed {
+			r.Post("/auth/demo-login", s.handleDemoLogin)
+		}
 
-		// Public artifact proxy (immutable MinIO keys rendered by <img> tags)
+		// Screenshot bytes. No session here: access is carried by the short-lived signature in the URL,
+		// which only authenticated API responses hand out (see artifacts.go).
 		r.Get("/artifacts/*", s.handleServeArtifact)
 
-		// Public HMAC-SHA256 CI webhook trigger
+		// HMAC-SHA256 CI webhook trigger
 		r.Post("/webhooks/ci", s.handleCIWebhook)
 
 		// Worker-authenticated internal endpoints
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireWorkerToken(s.Cfg.WorkerToken))
 			r.Post("/internal/jobs/{id}/start", s.handleJobStart)
+			r.Post("/internal/jobs/{id}/heartbeat", s.handleJobHeartbeat)
+			r.Post("/internal/jobs/{id}/release", s.handleJobRelease)
 			r.Post("/internal/jobs/{id}/complete", s.handleJobComplete)
 			r.Post("/internal/workers/heartbeat", s.handleWorkerHeartbeat)
+		})
+
+		// Live event stream. EventSource cannot set headers, so this is the one route that takes ?token=.
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequireAuthAllowQueryToken(s.Cfg.JWTSecret))
+			r.Get("/events/stream", s.handleEventStream)
 		})
 
 		// Authenticated dashboard & API endpoints (JWT + 4-tier RBAC)
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireAuth(s.Cfg.JWTSecret))
 
-			// Viewer+ (read-only + live SSE + JUnit export)
+			// Viewer+ (read-only + JUnit export)
 			r.Get("/auth/me", s.handleMe)
-			r.Get("/events/stream", s.handleEventStream)
+			r.Get("/system/status", s.handleSystemStatus)
 			r.Get("/suites", s.handleListSuites)
 			r.Get("/suites/{id}", s.handleGetSuite)
 			r.Get("/suites/{id}/baselines", s.handleListBaselines)
@@ -71,7 +120,6 @@ func NewRouter(s *Server) http.Handler {
 			r.Get("/runs/{id}", s.handleGetRun)
 			r.Get("/runs/{id}/junit.xml", s.handleRunJUnitXML)
 			r.Get("/workers", s.handleListWorkers)
-			r.Get("/audit-logs", s.handleListAuditLogs)
 
 			// Reviewer+ (trigger/cancel/retry runs, approve/bulk-approve/rollback baselines)
 			r.Group(func(r chi.Router) {
@@ -84,12 +132,13 @@ func NewRouter(s *Server) http.Handler {
 				r.Post("/suites/{id}/baselines/{shardKey}/rollback", s.handleRollbackBaseline)
 			})
 
-			// Admin+ (create/edit suites, test webhooks)
+			// Admin+ (create/edit suites, test webhooks, read the audit trail)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole(auth.RoleAdmin))
 				r.Post("/suites", s.handleCreateSuite)
 				r.Patch("/suites/{id}", s.handleUpdateSuite)
 				r.Post("/suites/{id}/webhooks/test", s.handleTestWebhook)
+				r.Get("/audit-logs", s.handleListAuditLogs)
 			})
 
 			// Owner only (destructive suite delete)
@@ -103,17 +152,32 @@ func NewRouter(s *Server) http.Handler {
 	return r
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SpecWatch-Signature-256, X-Worker-Token")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+// corsMiddleware echoes the Origin header when it is on the allow-list. An empty list means "*": the API
+// authenticates with bearer tokens, never cookies, so a wildcard does not expose a logged-in session.
+func corsMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowed := make(map[string]bool, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		allowed[strings.TrimRight(o, "/")] = true
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := r.Header.Get("Origin")
+			switch {
+			case len(allowed) == 0:
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			case allowed[origin]:
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+			}
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SpecWatch-Signature-256")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -137,17 +201,37 @@ func (s *Server) recordAudit(ctx context.Context, actorEmail, action, targetType
 	)
 }
 
+// handleHealth is public and deliberately terse: liveness plus the two flags the login screen needs.
+// Bucket names, queue depth and worker counts moved to the authenticated /v1/system/status.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
 
+	status := http.StatusOK
+	state := "ok"
 	if err := s.Pool.Ping(ctx); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "degraded", "postgres": err.Error()})
-		return
+		log.Printf("[specwatch-cp] health: postgres ping failed: %v", err)
+		status, state = http.StatusServiceUnavailable, "degraded"
+	} else if _, err := s.Broker.StreamStats(ctx); err != nil {
+		log.Printf("[specwatch-cp] health: jetstream check failed: %v", err)
+		status, state = http.StatusServiceUnavailable, "degraded"
 	}
+	writeJSON(w, status, map[string]any{
+		"status":        state,
+		"version":       "2.1.0",
+		"demoMode":      s.Cfg.AutoSeed,
+		"signupEnabled": s.Cfg.AllowSignup,
+		"timestamp":     time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+
 	natsStats, err := s.Broker.StreamStats(ctx)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "degraded", "nats": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	var onlineWorkers int
@@ -155,7 +239,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "ok",
-		"version":       "2.0.0",
+		"version":       "2.1.0",
 		"postgres":      "connected",
 		"jetstream":     natsStats,
 		"minio":         s.Store.Bucket,
@@ -194,7 +278,13 @@ func (s *Server) issueTokenPair(u userDTO) (string, string, error) {
 	return access, refresh, err
 }
 
+// handleRegister is closed unless ALLOW_SIGNUP=true, and a self-registered account is always a read-only
+// viewer: it used to be a reviewer, which let any anonymous visitor trigger runs and approve baselines.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.Cfg.AllowSignup {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "self-registration is disabled; ask an owner for an account"})
+		return
+	}
 	var body struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -221,22 +311,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	var roleStr string
 	err = s.Pool.QueryRow(r.Context(), `
 		INSERT INTO users (email, name, password_hash, role)
-		VALUES ($1, $2, $3, 'reviewer')
+		VALUES ($1, $2, $3, 'viewer')
 		RETURNING id, email, name, role, created_at`,
 		email, name, hash,
 	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &u.CreatedAt)
 	if err != nil {
-		if strings.Contains(err.Error(), "duplicate") || strings.Contains(err.Error(), "unique") {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "email already registered"})
 			return
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	u.Role = auth.Role(roleStr)
 	access, refresh, err := s.issueTokenPair(u)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -268,13 +359,52 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	u.Role = auth.Role(roleStr)
 	access, refresh, err := s.issueTokenPair(u)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"user":         u,
+		"accessToken":  access,
+		"refreshToken": refresh,
+		"expiresIn":    s.Cfg.JWTExpiresInSec,
+	})
+}
+
+// handleDemoLogin signs a visitor in as one of the three seeded demo accounts. It is only routed when
+// AUTO_SEED=true, so the dashboard no longer has to ship a shared demo password in its bundle and the demo
+// accounts themselves have no usable password.
+func (s *Server) handleDemoLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	email, ok := demo.AccountEmail(auth.Role(body.Role))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "role must be owner, reviewer or viewer"})
+		return
+	}
+	var u userDTO
+	var roleStr string
+	err := s.Pool.QueryRow(r.Context(), `
+		SELECT id, email, name, role, created_at FROM users WHERE email = $1`, email,
+	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &u.CreatedAt)
+	if err != nil {
+		s.writeError(w, r, err, "demo account is not seeded")
+		return
+	}
+	u.Role = auth.Role(roleStr)
+	access, refresh, err := s.issueTokenPair(u)
+	if err != nil {
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -310,7 +440,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	u.Role = auth.Role(roleStr)
 	access, refresh, err := s.issueTokenPair(u)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -407,16 +537,22 @@ func (s *Server) StartScheduler(ctx context.Context) {
 	}
 }
 
+// runDueScheduledSuites claims every due suite in one statement. SKIP LOCKED plus the immediate
+// last_scheduled_at bump means two control-plane replicas never trigger the same schedule twice.
 func (s *Server) runDueScheduledSuites(ctx context.Context) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id FROM suites
-		WHERE schedule_interval_min > 0
-		  AND (last_scheduled_at IS NULL OR last_scheduled_at <= NOW() - (schedule_interval_min * INTERVAL '1 minute'))`)
+		UPDATE suites SET last_scheduled_at = NOW()
+		WHERE id IN (
+			SELECT id FROM suites
+			WHERE schedule_interval_min > 0
+			  AND (last_scheduled_at IS NULL OR last_scheduled_at <= NOW() - (schedule_interval_min * INTERVAL '1 minute'))
+			FOR NO KEY UPDATE SKIP LOCKED
+		)
+		RETURNING id`)
 	if err != nil {
+		log.Printf("[specwatch-cp] scheduler: claiming due suites failed: %v", err)
 		return
 	}
-	defer rows.Close()
-
 	var dueIDs []string
 	for rows.Next() {
 		var id string
@@ -424,11 +560,37 @@ func (s *Server) runDueScheduledSuites(ctx context.Context) {
 			dueIDs = append(dueIDs, id)
 		}
 	}
+	rows.Close()
+
 	for _, suiteID := range dueIDs {
-		_, _ = s.Pool.Exec(ctx, `UPDATE suites SET last_scheduled_at = NOW() WHERE id = $1`, suiteID)
-		_, _, _ = s.triggerRunForSuite(ctx, suiteID, triggerRunReq{
+		if _, _, err := s.triggerRunForSuite(ctx, suiteID, triggerRunReq{
 			TriggerSource: "scheduler",
 			GitBranch:     "scheduled",
-		})
+		}); err != nil {
+			log.Printf("[specwatch-cp] scheduler: suite %s was not triggered: %v", suiteID, err)
+		}
 	}
+}
+
+// EnsureBootstrapOwner creates the first owner account from BOOTSTRAP_OWNER_EMAIL/PASSWORD. With demo
+// seeding off and self-registration limited to viewers, this is how a fresh deployment gets its admin.
+func EnsureBootstrapOwner(ctx context.Context, pool *pgxpool.Pool, cfg config.Config) error {
+	if cfg.BootstrapOwnerEmail == "" {
+		return nil
+	}
+	hash, err := auth.HashPassword(cfg.BootstrapOwnerPassword)
+	if err != nil {
+		return err
+	}
+	tag, err := pool.Exec(ctx, `
+		INSERT INTO users (email, name, password_hash, role)
+		VALUES ($1, 'Owner', $2, 'owner')
+		ON CONFLICT (email) DO NOTHING`, cfg.BootstrapOwnerEmail, hash)
+	if err != nil {
+		return fmt.Errorf("bootstrap owner: %w", err)
+	}
+	if tag.RowsAffected() > 0 {
+		log.Printf("[specwatch-cp] Created bootstrap owner account %s", cfg.BootstrapOwnerEmail)
+	}
+	return nil
 }

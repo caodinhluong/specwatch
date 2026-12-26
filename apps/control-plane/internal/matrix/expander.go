@@ -7,7 +7,14 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
+
+// ReservedVarBaseURL is injected by ExpandMatrix from the suite's target. Letting a dataset row or a
+// per-run override redefine it would let whoever can trigger a run point the browser at any address.
+const ReservedVarBaseURL = "baseUrl"
 
 type Step struct {
 	Action    string `json:"action"` // goto | fill | click | selectOption | hover | press | waitForSelector | waitForTimeout | assertVisible | assertText | assertUrl | assertAttribute | assertCount | injectCss | screenshot
@@ -60,8 +67,26 @@ var (
 	nonSlugRe     = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
+// foldToASCII strips combining marks after canonical decomposition so "Gói Pro" becomes "Goi Pro"
+// instead of losing the accented letters entirely ("g-i-pro"), which made distinct rows collide.
+func foldToASCII(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range norm.NFD.String(raw) {
+		switch {
+		case unicode.Is(unicode.Mn, r):
+			continue
+		case r == 'đ' || r == 'Đ':
+			b.WriteByte('d')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func Slugify(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
+	s := strings.ToLower(strings.TrimSpace(foldToASCII(raw)))
 	s = nonSlugRe.ReplaceAllString(s, "-")
 	s = strings.Trim(s, "-")
 	if s == "" {
@@ -135,10 +160,14 @@ func ExpandMatrix(
 	}
 
 	shards := make([]ExpandedShard, 0, len(rows)*len(vps))
+	seenKeys := make(map[string]string, len(rows)*len(vps))
 	for rIdx, row := range rows {
 		rowName := strings.TrimSpace(row.Name)
 		if rowName == "" {
 			rowName = fmt.Sprintf("row-%d", rIdx+1)
+		}
+		if _, clash := row.Vars[ReservedVarBaseURL]; clash {
+			return nil, fmt.Errorf("row %q: variable %q is reserved and cannot be set by a dataset row or a run override", rowName, ReservedVarBaseURL)
 		}
 
 		// Merge baseUrl into variables so steps can reference {{baseUrl}}
@@ -180,8 +209,15 @@ func ExpandMatrix(
 				})
 			}
 
+			shardKey := fmt.Sprintf("%s__%s", Slugify(rowName), vpName)
+			label := fmt.Sprintf("row %q / viewport %q", rowName, vp.Name)
+			if prev, dup := seenKeys[shardKey]; dup {
+				return nil, fmt.Errorf("%s and %s both map to shard key %q; rename one of them", prev, label, shardKey)
+			}
+			seenKeys[shardKey] = label
+
 			shards = append(shards, ExpandedShard{
-				ShardKey: fmt.Sprintf("%s__%s", Slugify(rowName), vpName),
+				ShardKey: shardKey,
 				RowIndex: rIdx,
 				RowName:  rowName,
 				RowVars:  row.Vars,

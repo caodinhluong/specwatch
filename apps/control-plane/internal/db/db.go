@@ -24,7 +24,11 @@ func ConnectAndMigrate(ctx context.Context, databaseURL string) (*pgxpool.Pool, 
 }
 
 func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	// The whole script runs as one implicit transaction; the advisory lock serialises replicas (and parallel
+	// test binaries) that start at the same moment.
 	ddl := `
+	SELECT pg_advisory_xact_lock(727274001);
+
 	CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 	CREATE TABLE IF NOT EXISTS users (
@@ -32,9 +36,11 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 		email TEXT NOT NULL UNIQUE,
 		name TEXT NOT NULL,
 		password_hash TEXT NOT NULL,
-		role TEXT NOT NULL DEFAULT 'reviewer',
+		role TEXT NOT NULL DEFAULT 'viewer',
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
+
+	ALTER TABLE users ALTER COLUMN role SET DEFAULT 'viewer';
 
 	CREATE TABLE IF NOT EXISTS suites (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -88,6 +94,8 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_run_id UUID REFERENCES runs(id) ON DELETE SET NULL;
 	ALTER TABLE runs ADD COLUMN IF NOT EXISTS flaky_jobs INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE runs ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+	-- Per-run variable overrides, kept so "retry failed shards" re-runs with the same inputs.
+	ALTER TABLE runs ADD COLUMN IF NOT EXISTS var_overrides_json JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 	CREATE TABLE IF NOT EXISTS job_executions (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -126,6 +134,22 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS is_flaky BOOLEAN NOT NULL DEFAULT FALSE;
 	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb;
 	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS masked_boxes_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+	-- Dispatch bookkeeping. The job row doubles as its own outbox record: message_json is written in the same
+	-- transaction that creates the run, last_published_at stays NULL until JetStream has accepted the message,
+	-- and the reaper (internal/api/reaper.go) publishes whatever is still NULL.
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS message_json JSONB;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS publish_count INTEGER NOT NULL DEFAULT 1;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS last_published_at TIMESTAMPTZ;
+	-- A running job holds a lease that its worker renews; an expired lease means the worker is gone.
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+	-- Real pixel size of the captured screenshot (a full-page capture is usually taller than the viewport).
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS image_width INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE job_executions ADD COLUMN IF NOT EXISTS image_height INTEGER NOT NULL DEFAULT 0;
+
+	-- Rows created before the outbox columns existed were published by the old code path.
+	UPDATE job_executions SET last_published_at = created_at
+	WHERE last_published_at IS NULL AND message_json IS NULL;
 
 	CREATE TABLE IF NOT EXISTS visual_baselines (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -197,6 +221,17 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 	CREATE INDEX IF NOT EXISTS baseline_versions_lookup_idx ON baseline_versions (suite_id, shard_key, version_num DESC);
 	CREATE INDEX IF NOT EXISTS webhook_deliveries_suite_idx ON webhook_deliveries (suite_id, created_at DESC);
 	CREATE INDEX IF NOT EXISTS audit_logs_created_idx ON audit_logs (created_at DESC);
+	CREATE INDEX IF NOT EXISTS jobs_active_idx ON job_executions (status) WHERE status IN ('queued', 'running');
+
+	-- One job per shard per run. Databases that already contain duplicates keep working: the index is skipped
+	-- with a warning instead of blocking startup, and ExpandMatrix now refuses to create new duplicates.
+	DO $$
+	BEGIN
+		CREATE UNIQUE INDEX IF NOT EXISTS jobs_run_shard_uidx ON job_executions (run_id, shard_key);
+	EXCEPTION WHEN unique_violation THEN
+		RAISE WARNING 'specwatch: duplicate (run_id, shard_key) rows exist; unique index jobs_run_shard_uidx not created';
+	END
+	$$;
 	`
 	_, err := pool.Exec(ctx, ddl)
 	if err != nil {
