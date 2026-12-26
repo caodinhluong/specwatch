@@ -35,6 +35,10 @@ function normalizeCanvas(src: PNG, targetW: number, targetH: number): PNG {
   return out;
 }
 
+/** Mask fill, slate-800. Playwright paints captures with the same colour, see executor.ts. */
+export const MASK_COLOR_RGB = [30, 41, 59] as const;
+export const MASK_COLOR_HEX = '#1e293b';
+
 /**
  * Paints identical neutral mask pixels over dynamic regions (clocks, avatars, live counters)
  * on both baseline and actual canvases before pixelmatch runs so dynamic regions never
@@ -52,9 +56,9 @@ export function applyMasksToCanvas(png: PNG, masks: MaskBox[]): number {
     for (let y = y0; y < y1; y++) {
       for (let x = x0; x < x1; x++) {
         const idx = (png.width * y + x) << 2;
-        png.data[idx] = 30;
-        png.data[idx + 1] = 41;
-        png.data[idx + 2] = 59;
+        png.data[idx] = MASK_COLOR_RGB[0];
+        png.data[idx + 1] = MASK_COLOR_RGB[1];
+        png.data[idx + 2] = MASK_COLOR_RGB[2];
         png.data[idx + 3] = 255;
         maskedPixels++;
       }

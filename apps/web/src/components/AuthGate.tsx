@@ -1,8 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Lock, ScanEye, ShieldCheck, UserPlus } from 'lucide-react';
-import { api, tokenStore, type AuthUser } from '@/lib/api';
+import { api, tokenStore, type AuthUser, type UserRole } from '@/lib/api';
 
 interface Props {
   onAuthenticated: (user: AuthUser) => void;
@@ -12,40 +12,66 @@ const DEMO_ACCOUNTS = [
   {
     label: 'Owner Demo',
     role: 'Full Admin, Builder & Delete',
+    demoRole: 'owner',
     email: 'owner@specwatch.dev',
     badge: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
   },
   {
     label: 'QA Reviewer Demo',
     role: 'Run, Approve & Rollback',
+    demoRole: 'reviewer',
     email: 'reviewer@specwatch.dev',
     badge: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
   },
   {
     label: 'Viewer Demo',
     role: 'Read-Only RBAC Guard',
+    demoRole: 'viewer',
     email: 'viewer@specwatch.dev',
     badge: 'bg-slate-700/60 text-slate-300 border-slate-600',
   },
-] as const;
+] as const satisfies ReadonlyArray<{ label: string; role: string; demoRole: UserRole; email: string; badge: string }>;
 
 export function AuthGate({ onAuthenticated }: Props) {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('owner@specwatch.dev');
-  const [password, setPassword] = useState('specwatch123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // What the server offers: demo sign-in and self-registration are both off unless it says otherwise.
+  const [demoMode, setDemoMode] = useState(false);
+  const [signupEnabled, setSignupEnabled] = useState(false);
 
-  const doLogin = async (targetEmail: string, targetPassword: string) => {
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .health()
+      .then((h) => {
+        if (cancelled) return;
+        setDemoMode(h.demoMode === true);
+        setSignupEnabled(h.signupEnabled === true);
+      })
+      .catch(() => {
+        // Unreachable API: keep both off; the sign-in attempt will show the error.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const authenticate = async (
+    request: () => Promise<{ user: AuthUser; accessToken: string; refreshToken: string }>,
+    fallbackError: string,
+  ) => {
     setBusy(true);
     setError(null);
     try {
-      const res = await api.login({ email: targetEmail, password: targetPassword });
+      const res = await request();
       tokenStore.set(res.accessToken, res.refreshToken);
       onAuthenticated(res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Login failed');
+      setError(err instanceof Error ? err.message : fallbackError);
     } finally {
       setBusy(false);
     }
@@ -53,21 +79,11 @@ export function AuthGate({ onAuthenticated }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (mode === 'login') {
-      await doLogin(email, password);
+    if (mode === 'login' || !signupEnabled) {
+      await authenticate(() => api.login({ email, password }), 'Login failed');
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await api.register({ name: name.trim(), email, password });
-      tokenStore.set(res.accessToken, res.refreshToken);
-      onAuthenticated(res.user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Registration failed');
-    } finally {
-      setBusy(false);
-    }
+    await authenticate(() => api.register({ name: name.trim(), email, password }), 'Registration failed');
   };
 
   return (
@@ -84,6 +100,7 @@ export function AuthGate({ onAuthenticated }: Props) {
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-5 shadow-2xl">
+          {signupEnabled && (
           <div className="grid grid-cols-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
             <button
               type="button"
@@ -106,9 +123,10 @@ export function AuthGate({ onAuthenticated }: Props) {
               Register
             </button>
           </div>
+          )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-            {mode === 'register' && (
+            {mode === 'register' && signupEnabled && (
               <div>
                 <label className="block text-xs text-slate-400 mb-1">Full Name</label>
                 <input
@@ -128,6 +146,7 @@ export function AuthGate({ onAuthenticated }: Props) {
               <input
                 type="email"
                 required
+                autoComplete="username"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
@@ -140,6 +159,7 @@ export function AuthGate({ onAuthenticated }: Props) {
                 type="password"
                 required
                 minLength={mode === 'register' ? 8 : 1}
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
@@ -165,18 +185,22 @@ export function AuthGate({ onAuthenticated }: Props) {
             </button>
           </form>
 
-          <div className="border-t border-slate-800 pt-4 space-y-2.5">
+          {demoMode && (
+          <div className="border-t border-slate-800 pt-4 space-y-2.5" data-testid="demo-accounts">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
               1-Click Seeded RBAC Demo Accounts
             </div>
+            <p className="text-[11px] text-amber-300/90">
+              Demo mode is on (AUTO_SEED=true): anyone who can reach this server can sign in. Do not expose it.
+            </p>
             <div className="space-y-2">
               {DEMO_ACCOUNTS.map((acc) => (
                 <button
                   key={acc.email}
                   type="button"
                   disabled={busy}
-                  onClick={() => void doLogin(acc.email, 'specwatch123')}
+                  onClick={() => void authenticate(() => api.demoLogin(acc.demoRole), 'Demo login failed')}
                   className="flex w-full items-center justify-between rounded-xl border border-slate-800 bg-slate-950/80 px-3.5 py-2.5 text-left hover:border-slate-700 hover:bg-slate-900 disabled:opacity-50"
                 >
                   <div>
@@ -190,6 +214,7 @@ export function AuthGate({ onAuthenticated }: Props) {
               ))}
             </div>
           </div>
+          )}
         </div>
       </div>
     </div>

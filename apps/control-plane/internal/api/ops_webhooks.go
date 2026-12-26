@@ -44,7 +44,7 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 		body.WorkerID, body.Hostname, body.ChromiumVersion, body.Concurrency, body.InFlight, body.CompletedJobs,
 	)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -62,7 +62,7 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		FROM worker_heartbeats
 		ORDER BY last_seen_at DESC LIMIT 30`)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -103,7 +103,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	if url == "" {
@@ -119,7 +119,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		GitBranch:   "main",
 		TriggeredAt: time.Now().UTC(),
 	}
-	res := webhook.Deliver(r.Context(), s.HTTPClient, url, webhook.Format(format), secret, payload)
+	res := s.deliverWebhook(r.Context(), url, webhook.Format(format), secret, payload)
 	status := "delivered"
 	if res.Error != "" {
 		status = "failed"
@@ -158,7 +158,7 @@ func (s *Server) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Requ
 		WHERE suite_id = $1
 		ORDER BY created_at DESC LIMIT 30`, suiteID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -190,7 +190,7 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		SELECT id, actor_email, action, target_type, target_id, metadata_json, created_at
 		FROM audit_logs ORDER BY created_at DESC LIMIT 50`)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -221,8 +221,10 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// VerifyHMACSignature is false for an empty secret, so an unconfigured secret rejects every request
+	// instead of accepting unsigned ones.
 	sig := r.Header.Get("X-SpecWatch-Signature-256")
-	if s.Cfg.WebhookHMACSecret != "" && !matrix.VerifyHMACSignature(bodyBytes, sig, s.Cfg.WebhookHMACSecret) {
+	if !matrix.VerifyHMACSignature(bodyBytes, sig, s.Cfg.WebhookHMACSecret) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid HMAC signature"})
 		return
 	}
@@ -246,7 +248,7 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -258,7 +260,7 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 		VarOverrides:      payload.VarOverrides,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.writeError(w, r, err, "suiteSlug not found")
 		return
 	}
 
@@ -269,21 +271,4 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 		"statusUrl": fmt.Sprintf("/v1/runs/%s", runID),
 		"junitUrl":  fmt.Sprintf("/v1/runs/%s/junit.xml", runID),
 	})
-}
-
-func (s *Server) handleServeArtifact(w http.ResponseWriter, r *http.Request) {
-	key := strings.TrimPrefix(chi.URLParam(r, "*"), "/")
-	if key == "" || strings.Contains(key, "..") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid artifact key"})
-		return
-	}
-	data, contentType, err := s.Store.GetBytes(r.Context(), key)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "artifact not found"})
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
 }

@@ -1,13 +1,17 @@
+# Secrets are read from .env and have no fallback: run `make env` once to generate them.
+# Published ports bind to BIND_ADDR (127.0.0.1 by default) so a development stack is not reachable from the
+# network. Postgres/MinIO keep development credentials by default; change them in .env for anything shared.
 services:
   postgres:
     image: postgres:16-alpine
     container_name: specwatch-postgres
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-specwatch}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-specwatch_dev}
       POSTGRES_DB: ${POSTGRES_DB:-specwatch}
     ports:
-      - "${POSTGRES_PORT:-5434}:5432"
+      - "${BIND_ADDR:-127.0.0.1}:${POSTGRES_PORT:-5434}:5432"
     volumes:
       - specwatch_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -19,10 +23,14 @@ services:
   nats:
     image: nats:2.10-alpine
     container_name: specwatch-nats
-    command: ["-js", "-m", "8222"]
+    restart: unless-stopped
+    # -sd: JetStream state on a volume, so queued jobs survive a container restart.
+    command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-      - "${NATS_PORT:-4222}:4222"
-      - "${NATS_MONITOR_PORT:-8222}:8222"
+      - "${BIND_ADDR:-127.0.0.1}:${NATS_PORT:-4222}:4222"
+      - "${BIND_ADDR:-127.0.0.1}:${NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - specwatch_natsdata:/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
       interval: 5s
@@ -30,15 +38,17 @@ services:
       retries: 10
 
   minio:
-    image: coollabsio/minio:latest
+    # Pinned by digest: ":latest" made every build depend on whatever was pushed that day.
+    image: coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9
     container_name: specwatch-minio
+    restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-specwatch}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-specwatch_secret}
     ports:
-      - "${MINIO_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "${BIND_ADDR:-127.0.0.1}:${MINIO_PORT:-9000}:9000"
+      - "${BIND_ADDR:-127.0.0.1}:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - specwatch_miniodata:/data
     healthcheck:
@@ -52,6 +62,7 @@ services:
       context: ./apps/control-plane
       dockerfile: Dockerfile
     container_name: specwatch-control-plane
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,12 +80,22 @@ services:
       MINIO_BUCKET: ${MINIO_BUCKET:-specwatch-artifacts}
       MINIO_USE_SSL: "false"
       INTERNAL_BASE_URL: http://control-plane:8080
-      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-specwatch-dev-hmac-secret}
-      JWT_SECRET: ${JWT_SECRET:-specwatch-dev-jwt-secret-change-me}
-      WORKER_TOKEN: ${WORKER_TOKEN:-specwatch-dev-worker-token}
-      AUTO_SEED: "true"
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:?run `make env` to create .env}
+      JWT_SECRET: ${JWT_SECRET:?run `make env` to create .env}
+      WORKER_TOKEN: ${WORKER_TOKEN:?run `make env` to create .env}
+      AUTO_SEED: ${AUTO_SEED:-false}
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-false}
+      BOOTSTRAP_OWNER_EMAIL: ${BOOTSTRAP_OWNER_EMAIL:-}
+      BOOTSTRAP_OWNER_PASSWORD: ${BOOTSTRAP_OWNER_PASSWORD:-}
+      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
     ports:
-      - "${CONTROL_PLANE_PORT:-8080}:8080"
+      - "${BIND_ADDR:-127.0.0.1}:${CONTROL_PLANE_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   worker:
     build:
@@ -86,7 +107,7 @@ services:
       minio:
         condition: service_healthy
       control-plane:
-        condition: service_started
+        condition: service_healthy
     environment:
       NATS_URL: nats://nats:4222
       CONTROL_PLANE_URL: http://control-plane:8080
@@ -94,8 +115,13 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-specwatch}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-specwatch_secret}
       MINIO_BUCKET: ${MINIO_BUCKET:-specwatch-artifacts}
-      WORKER_TOKEN: ${WORKER_TOKEN:-specwatch-dev-worker-token}
+      WORKER_TOKEN: ${WORKER_TOKEN:?run `make env` to create .env}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      # Must be the same list as the control plane's: it is enforced on both sides.
+      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-}
+    restart: unless-stopped
+    # Time to finish or hand back in-flight jobs on `docker compose stop` (SHUTDOWN_GRACE_SEC is 20s).
+    stop_grace_period: 40s
 
   web:
     build:
@@ -104,11 +130,13 @@ services:
       args:
         NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8080}
     container_name: specwatch-web
+    restart: unless-stopped
     depends_on:
       - control-plane
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "${BIND_ADDR:-127.0.0.1}:${WEB_PORT:-3000}:3000"
 
 volumes:
   specwatch_pgdata:
   specwatch_miniodata:
+  specwatch_natsdata:

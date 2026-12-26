@@ -1,7 +1,22 @@
-import type { Browser } from 'playwright';
+import type { Browser, Locator } from 'playwright';
 import { PNG } from 'pngjs';
-import type { ArtifactStorage } from './s3.js';
-import { comparePngBuffers, type MaskBox } from './visual.js';
+import { assertNavigableUrl, EGRESS_BLOCK_HEADER } from './egress.js';
+import { isObjectNotFound, type ArtifactStorage } from './s3.js';
+import { comparePngBuffers, MASK_COLOR_HEX, type MaskBox } from './visual.js';
+
+/** Thrown when the job's deadline passed or the control plane said to stop; the job is not reported. */
+export class JobAbortedError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'JobAbortedError';
+  }
+}
+
+function abortReason(signal: AbortSignal): string {
+  const r: unknown = signal.reason;
+  if (r instanceof Error) return r.message;
+  return typeof r === 'string' && r ? r : 'job aborted';
+}
 
 export interface StepDef {
   action: string;
@@ -22,6 +37,12 @@ export interface JobMessage {
   steps: StepDef[];
   maskSelectors?: string[];
   maxRetries?: number;
+  /**
+   * The baseline to compare against. The worker overwrites whatever the queue message carried with the value
+   * the control plane returns from /start, because the message may be older than the latest approval.
+   * Empty means the shard has no baseline yet: the worker only uploads its screenshot, and the control plane
+   * decides whether that screenshot becomes the first baseline.
+   */
   baselineS3Key: string;
   diffThresholdPct: number;
 }
@@ -55,7 +76,6 @@ export interface JobExecutionReport {
   networkErrors: Array<{ url: string; status: number }>;
   metrics: WebVitalsMetrics;
   maskedBoxes: MaskBox[];
-  baselineS3Key: string;
   actualS3Key: string;
   diffS3Key: string;
   diffPixels: number;
@@ -63,7 +83,7 @@ export interface JobExecutionReport {
   diffRatioPct: number;
   errorMessage: string;
   workerId: string;
-  baselineBootstrapped: boolean;
+  /** Size of the screenshot itself (a full-page capture is usually taller than the viewport). */
   width: number;
   height: number;
 }
@@ -73,6 +93,7 @@ async function runSingleAttempt(
   storage: ArtifactStorage,
   workerId: string,
   job: JobMessage,
+  signal?: AbortSignal,
 ): Promise<Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'>> {
   const started = Date.now();
   const assertions: AssertionRecord[] = [];
@@ -94,7 +115,23 @@ async function runSingleAttempt(
     },
     deviceScaleFactor: 1,
   });
-  const page = await context.newPage();
+  // Closing the context makes every pending Playwright call reject, which is how a deadline or a
+  // cancellation interrupts a step that is still waiting.
+  // close() is shared: a second call while the first is still in flight returns before the context is gone.
+  let closing: Promise<void> | null = null;
+  const closeContext = (): Promise<void> => (closing ??= context.close().catch(() => {}));
+  const onAbort = () => {
+    void closeContext();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw new JobAbortedError(abortReason(signal));
+  };
+
+  const page = await context.newPage().catch((err: unknown) => {
+    throwIfAborted();
+    throw err;
+  });
 
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
@@ -110,29 +147,56 @@ async function runSingleAttempt(
     }
   });
 
-  const collectMaskBoxes = async (): Promise<MaskBox[]> => {
+  /**
+   * Resolves mask selectors to locators (for Playwright's own masking of the capture) and to boxes in page
+   * coordinates (for masking the baseline during comparison). boundingBox() is relative to the viewport, so
+   * the scroll offset is added: a full-page screenshot is in page coordinates.
+   */
+  const collectMasks = async (): Promise<{ boxes: MaskBox[]; locators: Locator[] }> => {
     const boxes: MaskBox[] = [];
+    const locators: Locator[] = [];
+    const scroll = await page
+      .evaluate(() => {
+        const w = globalThis as unknown as { scrollX?: number; scrollY?: number };
+        return { x: w.scrollX || 0, y: w.scrollY || 0 };
+      })
+      .catch(() => ({ x: 0, y: 0 }));
     for (const selector of job.maskSelectors || []) {
       try {
         const locs = page.locator(selector);
         const count = await locs.count();
-        for (let i = 0; i < Math.min(count, 10); i++) {
+        if (count === 0) continue;
+        locators.push(locs);
+        for (let i = 0; i < Math.min(count, 50); i++) {
           const box = await locs.nth(i).boundingBox();
           if (box && box.width > 0 && box.height > 0) {
             boxes.push({
-              x: Math.round(box.x),
-              y: Math.round(box.y),
-              width: Math.round(box.width),
-              height: Math.round(box.height),
+              x: Math.floor(box.x + scroll.x),
+              y: Math.floor(box.y + scroll.y),
+              width: Math.ceil(box.width) + 1,
+              height: Math.ceil(box.height) + 1,
               selector,
             });
           }
         }
       } catch {
-        // Ignore missing optional mask targets
+        // Ignore missing or invalid optional mask targets
       }
     }
-    return boxes;
+    return { boxes, locators };
+  };
+
+  const capture = async (): Promise<Buffer> => {
+    const masks = await collectMasks();
+    maskedBoxes = masks.boxes;
+    return page.screenshot({
+      fullPage: true,
+      type: 'png',
+      animations: 'disabled',
+      caret: 'hide',
+      mask: masks.locators,
+      maskColor: MASK_COLOR_HEX,
+    });
   };
 
   let functionalFailed = false;
@@ -141,6 +205,7 @@ async function runSingleAttempt(
 
   try {
     for (let idx = 0; idx < job.steps.length; idx++) {
+      throwIfAborted();
       const step = job.steps[idx]!;
       const stepStart = Date.now();
       const target = step.target || '';
@@ -148,7 +213,12 @@ async function runSingleAttempt(
       try {
         switch (step.action) {
           case 'goto': {
+            assertNavigableUrl(target);
             const resp = await page.goto(target, { waitUntil: 'networkidle', timeout: 20_000 });
+            if (resp && resp.headers()[EGRESS_BLOCK_HEADER] === 'blocked') {
+              const why = (await resp.text().catch(() => '')).slice(0, 300);
+              throw new Error(why || 'Navigation blocked by SpecWatch egress policy');
+            }
             if (resp && resp.status() >= 500) {
               throw new Error(`Navigation returned HTTP ${resp.status()}`);
             }
@@ -345,8 +415,7 @@ async function runSingleAttempt(
             break;
           }
           case 'screenshot': {
-            maskedBoxes = await collectMaskBoxes();
-            screenshotBuf = await page.screenshot({ fullPage: true, type: 'png' });
+            screenshotBuf = await capture();
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -395,58 +464,77 @@ async function runSingleAttempt(
       })
       .catch(() => metrics);
 
+    throwIfAborted();
+
     if (!screenshotBuf) {
-      maskedBoxes = await collectMaskBoxes();
-      screenshotBuf = await page.screenshot({ fullPage: true, type: 'png' }).catch(() => null);
+      screenshotBuf = await capture().catch(() => null);
     }
+    throwIfAborted();
   } finally {
-    await context.close();
+    signal?.removeEventListener('abort', onAbort);
+    await closeContext();
   }
 
   let actualS3Key = '';
-  let baselineS3Key = job.baselineS3Key || '';
+  const baselineS3Key = job.baselineS3Key || '';
   let diffS3Key = '';
   let diffPixels = 0;
   let totalPixels = 0;
   let diffRatioPct = 0;
-  let baselineBootstrapped = false;
   let width = job.viewport.width;
   let height = job.viewport.height;
   let visualFailed = false;
+  // A comparison that could not be carried out is a failure, never a pass. Storage outages are thrown so
+  // the message is redelivered; a baseline that is gone or unreadable fails the job with a clear reason.
+  let compareError = '';
 
-  if (screenshotBuf) {
+  if (!screenshotBuf) {
+    compareError = 'Screenshot could not be captured, so the visual check did not run';
+  } else {
     const parsedActual = PNG.sync.read(screenshotBuf);
     width = parsedActual.width;
     height = parsedActual.height;
+    totalPixels = width * height;
 
     actualS3Key = `runs/${job.runId}/${job.shardKey}/actual.png`;
     await storage.putBuffer(actualS3Key, screenshotBuf, 'image/png');
 
-    if (!baselineS3Key) {
-      baselineS3Key = `baselines/${job.suiteId}/${job.shardKey}.png`;
-      await storage.putBuffer(baselineS3Key, screenshotBuf, 'image/png');
-      baselineBootstrapped = true;
-      totalPixels = width * height;
-    } else {
+    if (baselineS3Key) {
+      let baseBuf: Buffer | null = null;
       try {
-        const baseBuf = await storage.getBuffer(baselineS3Key);
-        const diff = comparePngBuffers(baseBuf, screenshotBuf, 0.12, maskedBoxes);
-        diffPixels = diff.diffPixels;
-        totalPixels = diff.totalPixels;
-        diffRatioPct = diff.diffRatioPct;
-        width = diff.width;
-        height = diff.height;
-
-        diffS3Key = `runs/${job.runId}/${job.shardKey}/diff.png`;
-        await storage.putBuffer(diffS3Key, diff.diffBuffer, 'image/png');
-
-        if (diffRatioPct > job.diffThresholdPct) {
-          visualFailed = true;
-        }
+        baseBuf = await storage.getBuffer(baselineS3Key);
       } catch (err) {
-        console.warn(`[specwatch-worker] Baseline fetch/diff failed for ${baselineS3Key}:`, err);
+        if (!isObjectNotFound(err)) throw err;
+      }
+
+      if (!baseBuf) {
+        compareError = `Baseline image ${baselineS3Key} is missing from storage; roll the baseline back to a stored version before re-running`;
+      } else {
+        let diff: ReturnType<typeof comparePngBuffers> | null = null;
+        try {
+          diff = comparePngBuffers(baseBuf, screenshotBuf, 0.12, maskedBoxes);
+        } catch (err) {
+          compareError = `Baseline image ${baselineS3Key} could not be compared: ${err instanceof Error ? err.message : String(err)}`;
+        }
+        if (diff) {
+          diffPixels = diff.diffPixels;
+          totalPixels = diff.totalPixels;
+          diffRatioPct = diff.diffRatioPct;
+
+          diffS3Key = `runs/${job.runId}/${job.shardKey}/diff.png`;
+          await storage.putBuffer(diffS3Key, diff.diffBuffer, 'image/png');
+
+          if (diffRatioPct > job.diffThresholdPct) {
+            visualFailed = true;
+          }
+        }
       }
     }
+  }
+
+  if (compareError && !functionalFailed) {
+    functionalFailed = true;
+    errorMessage = compareError;
   }
 
   let status: 'passed' | 'failed' | 'visual_diff' = 'passed';
@@ -464,7 +552,6 @@ async function runSingleAttempt(
     networkErrors,
     metrics,
     maskedBoxes,
-    baselineS3Key,
     actualS3Key,
     diffS3Key,
     diffPixels,
@@ -472,7 +559,6 @@ async function runSingleAttempt(
     diffRatioPct,
     errorMessage,
     workerId,
-    baselineBootstrapped,
     width,
     height,
   };
@@ -481,18 +567,23 @@ async function runSingleAttempt(
 /**
  * Executes a sharded Playwright job with automatic flake retry loop.
  * If an initial attempt fails and a retry succeeds, marks `isFlaky: true`.
+ *
+ * Throws JobAbortedError when `signal` fires (deadline, cancellation, shutdown) and rethrows storage
+ * errors; in both cases nothing must be reported as a result.
  */
 export async function executePlaywrightShard(
   browser: Browser,
   storage: ArtifactStorage,
   workerId: string,
   job: JobMessage,
+  signal?: AbortSignal,
 ): Promise<JobExecutionReport> {
   const maxAttempts = 1 + Math.min(3, Math.max(0, job.maxRetries ?? 0));
   let lastReport: Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'> | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    lastReport = await runSingleAttempt(browser, storage, workerId, job);
+    if (signal?.aborted) throw new JobAbortedError(abortReason(signal));
+    lastReport = await runSingleAttempt(browser, storage, workerId, job, signal);
     if (lastReport.status === 'passed') {
       return {
         ...lastReport,

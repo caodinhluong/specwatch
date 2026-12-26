@@ -72,3 +72,51 @@ func TestUnsupportedActionAndSanitizeSelectors(t *testing.T) {
 		t.Fatalf("unexpected sanitized selectors: %#v", clean)
 	}
 }
+
+func TestSlugifyFoldsDiacriticsInsteadOfDroppingLetters(t *testing.T) {
+	cases := map[string]string{
+		"Gói Pro":            "goi-pro",
+		"Gói Cơ Bản":         "goi-co-ban",
+		"Đăng ký — Miễn phí": "dang-ky-mien-phi",
+		"Crème Brûlée":       "creme-brulee",
+		"  Pro + SAVE20  ":   "pro-save20",
+		"日本語":                "default",
+		"":                   "default",
+	}
+	for in, want := range cases {
+		if got := Slugify(in); got != want {
+			t.Errorf("Slugify(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestExpandMatrixRejectsDuplicateShardKeys(t *testing.T) {
+	steps := []Step{{Action: "goto", Target: "{{baseUrl}}/"}}
+
+	// Two rows that differ only by punctuation used to collapse onto one key: the second job overwrote the
+	// first job's screenshots and they shared a single baseline.
+	rows := []DatasetRow{{Name: "Pro + SAVE20"}, {Name: "Pro SAVE20"}}
+	if _, err := ExpandMatrix("http://example.com", steps, rows, nil); err == nil {
+		t.Fatal("expected duplicate shard key error for rows differing only by punctuation")
+	}
+
+	vps := []Viewport{{Name: "Desktop", Width: 1440, Height: 900}, {Name: "desktop", Width: 1280, Height: 800}}
+	if _, err := ExpandMatrix("http://example.com", steps, []DatasetRow{{Name: "A"}}, vps); err == nil {
+		t.Fatal("expected duplicate shard key error for viewports differing only by case")
+	}
+
+	// Rows whose names are entirely non-Latin all slug to "default".
+	if _, err := ExpandMatrix("http://example.com", steps, []DatasetRow{{Name: "日本語"}, {Name: "中文"}}, nil); err == nil {
+		t.Fatal("expected duplicate shard key error for rows that both slug to \"default\"")
+	}
+}
+
+func TestExpandMatrixRejectsBaseURLOverrideFromRowVars(t *testing.T) {
+	steps := []Step{{Action: "goto", Target: "{{baseUrl}}/login"}}
+	rows := []DatasetRow{{Name: "evil", Vars: map[string]string{"baseUrl": "http://169.254.169.254"}}}
+
+	shards, err := ExpandMatrix("https://staging.example.com", steps, rows, nil)
+	if err == nil {
+		t.Fatalf("row vars must not override baseUrl, got target %q", shards[0].Steps[0].Target)
+	}
+}

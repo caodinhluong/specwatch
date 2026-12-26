@@ -34,22 +34,26 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
   const [onionOpacity, setOnionOpacity] = useState(50);
   const [showMasks, setShowMasks] = useState(true);
   const [approving, setApproving] = useState(false);
+  const [approveError, setApproveError] = useState<string | null>(null);
 
   if (!job) return null;
 
   const canReview = canRole(userRole, 'reviewer');
-  const baseSrc = artifactUrl(job.baselineS3Key, job.id);
-  const actualSrc = artifactUrl(job.actualS3Key, job.id);
-  const diffSrc = artifactUrl(job.diffS3Key, job.id);
+  const baseSrc = artifactUrl(job.baselineUrl);
+  const actualSrc = artifactUrl(job.actualUrl);
+  const diffSrc = artifactUrl(job.diffUrl);
   const masks = job.maskedBoxes || [];
   const vitals = job.metrics || {};
 
   const handleApprove = async () => {
     if (!canReview) return;
     setApproving(true);
+    setApproveError(null);
     try {
       await api.approveBaseline(job.id, 'Approved via Visual Diff Inspector');
       onApproved();
+    } catch (err) {
+      setApproveError(err instanceof Error ? err.message : 'Approval failed');
     } finally {
       setApproving(false);
     }
@@ -81,7 +85,18 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
           </div>
 
           <div className="flex items-center gap-2">
-            {job.actualS3Key && (job.status === 'visual_diff' || job.diffRatioPct > 0) && (
+            {approveError && (
+              <span role="alert" className="max-w-xs text-[11px] text-rose-300">
+                {approveError}
+              </span>
+            )}
+            {job.status === 'failed' && job.actualS3Key && (
+              <span className="max-w-xs text-[11px] text-amber-300">
+                Functional steps failed, so this screenshot cannot become a baseline.
+              </span>
+            )}
+            {/* Only a job whose steps all passed can be promoted: a failed job's screenshot may be an error page. */}
+            {job.actualS3Key && job.status === 'visual_diff' && (
               <button
                 type="button"
                 disabled={approving || !canReview}

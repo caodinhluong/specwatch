@@ -4,6 +4,15 @@ import {
   GetObjectCommand,
 } from '@aws-sdk/client-s3';
 
+/** True when S3/MinIO answered that the object does not exist (as opposed to being unreachable). */
+export function isObjectNotFound(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  // A missing bucket is also a 404, but it is a deployment fault, not a missing baseline.
+  if (e.name === 'NoSuchBucket' || e.Code === 'NoSuchBucket') return false;
+  return e.name === 'NoSuchKey' || e.Code === 'NoSuchKey' || e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404;
+}
+
 export class ArtifactStorage {
   private readonly client: S3Client;
   private readonly bucket: string;

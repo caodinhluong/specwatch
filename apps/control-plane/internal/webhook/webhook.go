@@ -9,7 +9,12 @@ import (
 	"time"
 
 	"github.com/caodinhluong/specwatch/control-plane/internal/matrix"
+	"github.com/caodinhluong/specwatch/control-plane/internal/netguard"
 )
+
+// defaultClient is used when the caller passes no client. It is the strict guard: public destinations only,
+// redirects re-validated, the dialled address checked. There is deliberately no unguarded fallback.
+var defaultClient = netguard.NewPolicy(nil).HTTPClient(8 * time.Second)
 
 type Format string
 
@@ -117,7 +122,7 @@ func Deliver(
 	payload RunNotification,
 ) DeliveryResult {
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		client = defaultClient
 	}
 	bodyObj := FormatPayload(format, payload)
 	raw, err := json.Marshal(bodyObj)

@@ -34,7 +34,7 @@ import {
   canRole,
   tokenStore,
   type AuthUser,
-  type HealthInfo,
+  type SystemStatus,
   type JobExecution,
   type RunItem,
   type SuiteItem,
@@ -74,7 +74,7 @@ export default function SpecWatchDashboard() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [tab, setTab] = useState<Tab>('runs');
-  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [health, setHealth] = useState<SystemStatus | null>(null);
   const [suites, setSuites] = useState<SuiteItem[]>([]);
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
@@ -109,7 +109,7 @@ export default function SpecWatchDashboard() {
     if (!user) return;
     try {
       const [h, s, r] = await Promise.all([
-        api.health().catch(() => null),
+        api.systemStatus().catch(() => null),
         api.listSuites(),
         api.listRuns(),
       ]);
@@ -600,7 +600,7 @@ export default function SpecWatchDashboard() {
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-5">
                     {filteredJobs.map((job) => {
-                      const thumbSrc = artifactUrl(job.diffS3Key || job.actualS3Key, job.id);
+                      const thumbSrc = artifactUrl(job.diffUrl || job.actualUrl);
                       return (
                         <div
                           key={job.id}

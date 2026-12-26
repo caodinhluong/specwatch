@@ -3,6 +3,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -76,4 +77,28 @@ func (s *Store) Copy(ctx context.Context, srcKey, dstKey string) error {
 	dst := minio.CopyDestOptions{Bucket: s.Bucket, Object: dstKey}
 	_, err := s.Client.CopyObject(ctx, dst, src)
 	return err
+}
+
+// IsNotFound reports whether err means the object (or bucket) does not exist, as opposed to an outage.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.Code == "NoSuchKey" || resp.Code == "NoSuchBucket" || resp.StatusCode == 404
+	}
+	return false
+}
+
+// Exists distinguishes "object is missing" (false, nil) from "storage could not be reached" (false, err).
+func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
+	_, err := s.Client.StatObject(ctx, s.Bucket, key, minio.StatObjectOptions{})
+	if err == nil {
+		return true, nil
+	}
+	if IsNotFound(err) {
+		return false, nil
+	}
+	return false, err
 }

@@ -5,8 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -60,7 +64,7 @@ func (s *Server) handleListSuites(w http.ResponseWriter, r *http.Request) {
 		FROM suites s
 		ORDER BY s.created_at ASC`)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -77,7 +81,7 @@ func (s *Server) handleListSuites(w http.ResponseWriter, r *http.Request) {
 			&item.WebhookURL, &item.WebhookFormat, &secret, &item.CreatedAt,
 			&item.RunCount, &item.BaselineCount,
 		); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			s.internalError(w, r, err)
 			return
 		}
 		_ = json.Unmarshal(stepsRaw, &item.Steps)
@@ -135,8 +139,13 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 	if req.WebhookFormat != "slack" && req.WebhookFormat != "discord" {
 		req.WebhookFormat = "generic"
 	}
-	if _, err := matrix.ExpandMatrix(req.TargetBaseURL, req.Steps, req.Dataset, req.Viewports); err != nil {
+	shards, err := matrix.ExpandMatrix(req.TargetBaseURL, req.Steps, req.Dataset, req.Viewports)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.validateSuiteURLs(r.Context(), req.TargetBaseURL, req.WebhookURL, shards); err != nil {
+		s.writeError(w, r, err, "")
 		return
 	}
 
@@ -151,7 +160,7 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 
 	var id string
 	var createdAt time.Time
-	err := s.Pool.QueryRow(r.Context(), `
+	err = s.Pool.QueryRow(r.Context(), `
 		INSERT INTO suites
 			(name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json,
 			 diff_threshold_pct, max_retries, schedule_interval_min, webhook_url, webhook_format, webhook_secret)
@@ -163,7 +172,7 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(req.WebhookURL), req.WebhookFormat, secret,
 	).Scan(&id, &createdAt)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -221,7 +230,7 @@ func (s *Server) handleGetSuite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	_ = json.Unmarshal(stepsRaw, &item.Steps)
@@ -261,7 +270,7 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	_ = json.Unmarshal(stepsRaw, &cur.Steps)
@@ -325,8 +334,13 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		cur.WebhookFormat = *patch.WebhookFormat
 	}
 
-	if _, err := matrix.ExpandMatrix(cur.TargetBaseURL, cur.Steps, cur.Dataset, cur.Viewports); err != nil {
+	shards, err := matrix.ExpandMatrix(cur.TargetBaseURL, cur.Steps, cur.Dataset, cur.Viewports)
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.validateSuiteURLs(r.Context(), cur.TargetBaseURL, cur.WebhookURL, shards); err != nil {
+		s.writeError(w, r, err, "")
 		return
 	}
 
@@ -349,7 +363,7 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		cur.WebhookURL, cur.WebhookFormat, id,
 	)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -367,7 +381,7 @@ func (s *Server) handleDeleteSuite(w http.ResponseWriter, r *http.Request) {
 	}
 	tag, err := s.Pool.Exec(r.Context(), `DELETE FROM suites WHERE id = $1`, id)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	if tag.RowsAffected() == 0 {
@@ -389,6 +403,48 @@ type triggerRunReq struct {
 	VarOverrides      map[string]string `json:"varOverrides"`
 	OnlyShardKeys     []string          `json:"onlyShardKeys,omitempty"`
 	ParentRunID       string            `json:"parentRunId,omitempty"`
+}
+
+// validateSuiteURLs applies the network guard to everything a suite can make SpecWatch connect to: the
+// target base URL, every absolute URL a goto step expands to, and the webhook.
+func (s *Server) validateSuiteURLs(ctx context.Context, targetBaseURL, webhookURL string, shards []matrix.ExpandedShard) error {
+	if err := s.guard().ValidateURL(ctx, targetBaseURL); err != nil {
+		return badRequest("targetBaseUrl: %v", err)
+	}
+	if err := s.validateGotoTargets(ctx, shards); err != nil {
+		return err
+	}
+	if strings.TrimSpace(webhookURL) != "" {
+		if err := s.guard().ValidateURL(ctx, webhookURL); err != nil {
+			return badRequest("webhookUrl: %v", err)
+		}
+	}
+	return nil
+}
+
+// validateGotoTargets checks each distinct origin reached by a goto step once (one DNS lookup per origin,
+// not per shard).
+func (s *Server) validateGotoTargets(ctx context.Context, shards []matrix.ExpandedShard) error {
+	checked := map[string]bool{}
+	for _, sh := range shards {
+		for idx, st := range sh.Steps {
+			if st.Action != "goto" {
+				continue
+			}
+			origin := st.Target
+			if u, err := url.Parse(st.Target); err == nil && u.Host != "" {
+				origin = u.Scheme + "://" + u.Host
+			}
+			if checked[origin] {
+				continue
+			}
+			checked[origin] = true
+			if err := s.guard().ValidateURL(ctx, st.Target); err != nil {
+				return badRequest("row %q step %d (goto): %v", sh.RowName, idx+1, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req triggerRunReq) (string, int, error) {
@@ -415,23 +471,39 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 	_ = json.Unmarshal(maskRaw, &masks)
 
 	if len(req.VarOverrides) > 0 {
+		if _, clash := req.VarOverrides[matrix.ReservedVarBaseURL]; clash {
+			return "", 0, badRequest("varOverrides may not set %q; use targetOverrideUrl (admin only)", matrix.ReservedVarBaseURL)
+		}
+		if len(dataset) == 0 {
+			// Without this the implicit "default" row is created inside ExpandMatrix and silently ignores
+			// the overrides.
+			dataset = []matrix.DatasetRow{{Name: "default", Vars: map[string]string{}}}
+		}
 		for i := range dataset {
-			if dataset[i].Vars == nil {
-				dataset[i].Vars = map[string]string{}
+			merged := make(map[string]string, len(dataset[i].Vars)+len(req.VarOverrides))
+			for k, v := range dataset[i].Vars {
+				merged[k] = v
 			}
 			for k, v := range req.VarOverrides {
-				dataset[i].Vars[k] = v
+				merged[k] = v
 			}
+			dataset[i].Vars = merged
 		}
 	}
 
 	effectiveBase := baseURL
 	if strings.TrimSpace(req.TargetOverrideURL) != "" {
-		effectiveBase = req.TargetOverrideURL
+		effectiveBase = strings.TrimSpace(req.TargetOverrideURL)
+	}
+	if err := s.guard().ValidateURL(ctx, effectiveBase); err != nil {
+		return "", 0, badRequest("target URL: %v", err)
 	}
 
 	shards, err := matrix.ExpandMatrix(effectiveBase, steps, dataset, viewports)
 	if err != nil {
+		return "", 0, badRequest("%v", err)
+	}
+	if err := s.validateGotoTargets(ctx, shards); err != nil {
 		return "", 0, err
 	}
 
@@ -448,21 +520,22 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 		}
 		shards = filtered
 		if len(shards) == 0 {
-			return "", 0, fmt.Errorf("no matching shards found to retry")
+			return "", 0, badRequest("no matching shards found to retry")
 		}
 	}
 
 	baselines := map[string]string{}
 	bRows, err := s.Pool.Query(ctx, `SELECT shard_key, s3_key FROM visual_baselines WHERE suite_id = $1`, suiteID)
-	if err == nil {
-		defer bRows.Close()
-		for bRows.Next() {
-			var k, s3Key string
-			if bRows.Scan(&k, &s3Key) == nil {
-				baselines[k] = s3Key
-			}
+	if err != nil {
+		return "", 0, err
+	}
+	for bRows.Next() {
+		var k, s3Key string
+		if bRows.Scan(&k, &s3Key) == nil {
+			baselines[k] = s3Key
 		}
 	}
+	bRows.Close()
 
 	triggerSource := req.TriggerSource
 	if triggerSource == "" {
@@ -471,6 +544,10 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 	branch := req.GitBranch
 	if branch == "" {
 		branch = "main"
+	}
+	overridesB, _ := json.Marshal(req.VarOverrides)
+	if len(req.VarOverrides) == 0 {
+		overridesB = []byte(`{}`)
 	}
 
 	tx, err := s.Pool.Begin(ctx)
@@ -486,33 +563,28 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 
 	var runID string
 	err = tx.QueryRow(ctx, `
-		INSERT INTO runs (suite_id, parent_run_id, trigger_source, git_sha, git_branch, target_override_url, status, total_jobs, started_at)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, 'queued', $7, NOW())
+		INSERT INTO runs (suite_id, parent_run_id, trigger_source, git_sha, git_branch, target_override_url, var_overrides_json, status, total_jobs, started_at)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7::jsonb, 'queued', $8, NOW())
 		RETURNING id`,
-		suiteID, parentPtr, triggerSource, req.GitSHA, branch, req.TargetOverrideURL, len(shards),
+		suiteID, parentPtr, triggerSource, req.GitSHA, branch, strings.TrimSpace(req.TargetOverrideURL), string(overridesB), len(shards),
 	).Scan(&runID)
 	if err != nil {
 		return "", 0, err
 	}
 
-	messages := make([]queue.JobMessage, 0, len(shards))
+	// Each job row is written together with the exact message a worker will receive. last_published_at stays
+	// NULL until JetStream accepts it, so a crash between this commit and the publish below loses nothing:
+	// the reaper publishes whatever is still unpublished.
+	type pending struct {
+		jobID   string
+		payload []byte
+	}
+	outbox := make([]pending, 0, len(shards))
 	for _, sh := range shards {
 		varsB, _ := json.Marshal(sh.RowVars)
 		baselineKey := baselines[sh.ShardKey]
-		var jobID string
-		err := tx.QueryRow(ctx, `
-			INSERT INTO job_executions
-				(run_id, suite_id, shard_key, row_index, row_name, row_vars_json, viewport_name, viewport_width, viewport_height, status, baseline_s3_key)
-			VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, 'queued', $10)
-			RETURNING id`,
-			runID, suiteID, sh.ShardKey, sh.RowIndex, sh.RowName, string(varsB),
-			sh.Viewport.Name, sh.Viewport.Width, sh.Viewport.Height, baselineKey,
-		).Scan(&jobID)
-		if err != nil {
-			return "", 0, err
-		}
-
-		messages = append(messages, queue.JobMessage{
+		jobID := uuid.NewString()
+		payload, err := json.Marshal(queue.JobMessage{
 			JobID:            jobID,
 			RunID:            runID,
 			SuiteID:          suiteID,
@@ -526,15 +598,39 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 			BaselineS3Key:    baselineKey,
 			DiffThresholdPct: threshold,
 		})
+		if err != nil {
+			return "", 0, err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO job_executions
+				(id, run_id, suite_id, shard_key, row_index, row_name, row_vars_json, viewport_name, viewport_width, viewport_height,
+				 status, baseline_s3_key, message_json, publish_count, last_published_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, 'queued', $11, $12::jsonb, 1, NULL)`,
+			jobID, runID, suiteID, sh.ShardKey, sh.RowIndex, sh.RowName, string(varsB),
+			sh.Viewport.Name, sh.Viewport.Width, sh.Viewport.Height, baselineKey, string(payload),
+		)
+		if err != nil {
+			return "", 0, err
+		}
+		outbox = append(outbox, pending{jobID: jobID, payload: payload})
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return "", 0, err
 	}
 
-	for _, msg := range messages {
-		if err := s.Broker.PublishJob(ctx, msg); err != nil {
-			return runID, len(messages), fmt.Errorf("publish shard %s: %w", msg.ShardKey, err)
+	published := make([]string, 0, len(outbox))
+	for _, item := range outbox {
+		if err := s.Broker.PublishRaw(ctx, item.payload, jobMsgID(item.jobID, 1)); err != nil {
+			// The run exists and is durable; the reaper will dispatch the remaining shards.
+			log.Printf("[specwatch-cp] run %s: publishing job %s failed, leaving it to the reaper: %v", runID, item.jobID, err)
+			break
+		}
+		published = append(published, item.jobID)
+	}
+	if len(published) > 0 {
+		if _, err := s.Pool.Exec(ctx, `UPDATE job_executions SET last_published_at = NOW() WHERE id = ANY($1::uuid[])`, published); err != nil {
+			log.Printf("[specwatch-cp] run %s: marking %d jobs as published failed: %v", runID, len(published), err)
 		}
 	}
 
@@ -542,10 +638,18 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 		Type:    "run.created",
 		RunID:   runID,
 		SuiteID: suiteID,
-		Data:    map[string]any{"totalJobs": len(messages), "triggerSource": triggerSource},
+		Data:    map[string]any{"totalJobs": len(outbox), "triggerSource": triggerSource},
 	})
 
-	return runID, len(messages), nil
+	return runID, len(outbox), nil
+}
+
+// jobMsgID is the JetStream de-duplication id of one publish of one job.
+func jobMsgID(jobID string, publishCount int) string {
+	if publishCount <= 1 {
+		return jobID
+	}
+	return fmt.Sprintf("%s:%d", jobID, publishCount)
 }
 
 func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
@@ -555,17 +659,28 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req triggerRunReq
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	// An empty body means "run with defaults"; a malformed one is an error, not a silent default run.
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+
+	// Fields that describe provenance are set by the server, not taken from the caller.
+	u := auth.UserFromContext(r.Context())
+	req.TriggerSource = "manual"
+	req.ParentRunID = ""
+	req.OnlyShardKeys = nil
+	if strings.TrimSpace(req.TargetOverrideURL) != "" && !auth.HasRole(u.Role, auth.RoleAdmin) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "targetOverrideUrl requires admin role or higher"})
+		return
+	}
 
 	runID, totalJobs, err := s.triggerRunForSuite(r.Context(), suiteID, req)
-	if err == pgx.ErrNoRows {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "suite not found"})
-		return
-	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.writeError(w, r, err, "suite not found")
 		return
 	}
+	s.recordAudit(r.Context(), u.Email, "run.triggered", "run", runID, map[string]any{"suiteId": suiteID, "totalJobs": totalJobs})
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"runId":     runID,
@@ -600,6 +715,10 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	var rows pgx.Rows
 	var err error
 	if suiteID != "" {
+		if _, perr := uuid.Parse(suiteID); perr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid suiteId"})
+			return
+		}
 		rows, err = s.Pool.Query(r.Context(), `
 			SELECT r.id, r.suite_id, s.name, r.parent_run_id::text, r.trigger_source, r.git_sha, r.git_branch,
 			       r.status, r.total_jobs, r.passed_jobs, r.failed_jobs, r.visual_diffs_count, r.flaky_jobs,
@@ -616,7 +735,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			ORDER BY r.created_at DESC LIMIT 30`)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -629,7 +748,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 			&item.Status, &item.TotalJobs, &item.PassedJobs, &item.FailedJobs, &item.VisualDiffsCount, &item.FlakyJobs,
 			&item.StartedAt, &item.FinishedAt, &item.CancelledAt, &item.CreatedAt,
 		); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			s.internalError(w, r, err)
 			return
 		}
 		runs = append(runs, item)
@@ -660,13 +779,19 @@ type jobDTO struct {
 	BaselineS3Key  string          `json:"baselineS3Key"`
 	ActualS3Key    string          `json:"actualS3Key"`
 	DiffS3Key      string          `json:"diffS3Key"`
-	DiffPixels     int             `json:"diffPixels"`
-	TotalPixels    int             `json:"totalPixels"`
-	DiffRatioPct   float64         `json:"diffRatioPct"`
-	ErrorMessage   string          `json:"errorMessage"`
-	WorkerID       string          `json:"workerId"`
-	StartedAt      *time.Time      `json:"startedAt"`
-	FinishedAt     *time.Time      `json:"finishedAt"`
+	// Short-lived signed URLs for the three images (empty when the image does not exist).
+	BaselineURL  string     `json:"baselineUrl"`
+	ActualURL    string     `json:"actualUrl"`
+	DiffURL      string     `json:"diffUrl"`
+	ImageWidth   int        `json:"imageWidth"`
+	ImageHeight  int        `json:"imageHeight"`
+	DiffPixels   int        `json:"diffPixels"`
+	TotalPixels  int        `json:"totalPixels"`
+	DiffRatioPct float64    `json:"diffRatioPct"`
+	ErrorMessage string     `json:"errorMessage"`
+	WorkerID     string     `json:"workerId"`
+	StartedAt    *time.Time `json:"startedAt"`
+	FinishedAt   *time.Time `json:"finishedAt"`
 }
 
 func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []jobDTO, error) {
@@ -693,7 +818,7 @@ func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []
 		       metrics_json, masked_boxes_json,
 		       baseline_s3_key, actual_s3_key, diff_s3_key,
 		       diff_pixels, total_pixels, diff_ratio_pct, error_message, worker_id,
-		       started_at, finished_at
+		       started_at, finished_at, image_width, image_height
 		FROM job_executions
 		WHERE run_id = $1
 		ORDER BY row_index ASC, viewport_name ASC`, runID)
@@ -703,6 +828,7 @@ func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []
 	defer jRows.Close()
 
 	jobs := make([]jobDTO, 0)
+	now := time.Now()
 	for jRows.Next() {
 		var j jobDTO
 		if err := jRows.Scan(
@@ -712,10 +838,13 @@ func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []
 			&j.Metrics, &j.MaskedBoxes,
 			&j.BaselineS3Key, &j.ActualS3Key, &j.DiffS3Key,
 			&j.DiffPixels, &j.TotalPixels, &j.DiffRatioPct, &j.ErrorMessage, &j.WorkerID,
-			&j.StartedAt, &j.FinishedAt,
+			&j.StartedAt, &j.FinishedAt, &j.ImageWidth, &j.ImageHeight,
 		); err != nil {
 			return nil, nil, err
 		}
+		j.BaselineURL = s.signArtifactURL(j.BaselineS3Key, now)
+		j.ActualURL = s.signArtifactURL(j.ActualS3Key, now)
+		j.DiffURL = s.signArtifactURL(j.DiffS3Key, now)
 		jobs = append(jobs, j)
 	}
 	return &run, jobs, nil
@@ -733,7 +862,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"run": run, "jobs": jobs})
@@ -748,10 +877,18 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 
 	tx, err := s.Pool.Begin(r.Context())
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer func() { _ = tx.Rollback(r.Context()) }()
+
+	// Lock order is jobs first, then the run: the same order /complete and baseline approval use, so a
+	// cancellation racing a completing shard waits instead of deadlocking.
+	if _, err := tx.Exec(r.Context(), `
+		SELECT id FROM job_executions WHERE run_id = $1 ORDER BY id FOR UPDATE`, runID); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 
 	var suiteID string
 	err = tx.QueryRow(r.Context(), `
@@ -765,17 +902,20 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
-	_, _ = tx.Exec(r.Context(), `
+	if _, err := tx.Exec(r.Context(), `
 		UPDATE job_executions
-		SET status = 'cancelled', finished_at = NOW()
-		WHERE run_id = $1 AND status IN ('queued', 'running')`, runID)
+		SET status = 'cancelled', finished_at = NOW(), lease_expires_at = NULL
+		WHERE run_id = $1 AND status IN ('queued', 'running')`, runID); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 
 	if err := tx.Commit(r.Context()); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -793,23 +933,24 @@ func (s *Server) handleRetryFailedShards(w http.ResponseWriter, r *http.Request)
 	}
 
 	var suiteID, gitSHA, gitBranch, targetOverride string
+	var overridesRaw []byte
 	err := s.Pool.QueryRow(r.Context(), `
-		SELECT suite_id, git_sha, git_branch, target_override_url FROM runs WHERE id = $1`, runID,
-	).Scan(&suiteID, &gitSHA, &gitBranch, &targetOverride)
-	if err == pgx.ErrNoRows {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "run not found"})
-		return
-	}
+		SELECT suite_id, git_sha, git_branch, target_override_url, var_overrides_json FROM runs WHERE id = $1`, runID,
+	).Scan(&suiteID, &gitSHA, &gitBranch, &targetOverride, &overridesRaw)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.writeError(w, r, err, "run not found")
 		return
 	}
+	// Re-run the failed shards with the inputs of the original run. Dropping the overrides used to turn a
+	// retry of a "regression" run into a run of the default variant.
+	varOverrides := map[string]string{}
+	_ = json.Unmarshal(overridesRaw, &varOverrides)
 
 	rows, err := s.Pool.Query(r.Context(), `
 		SELECT shard_key FROM job_executions
 		WHERE run_id = $1 AND status IN ('failed', 'visual_diff', 'cancelled')`, runID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer rows.Close()
@@ -831,11 +972,12 @@ func (s *Server) handleRetryFailedShards(w http.ResponseWriter, r *http.Request)
 		GitSHA:            gitSHA,
 		GitBranch:         gitBranch,
 		TargetOverrideURL: targetOverride,
+		VarOverrides:      varOverrides,
 		OnlyShardKeys:     failedKeys,
 		ParentRunID:       runID,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.writeError(w, r, err, "suite not found")
 		return
 	}
 
@@ -861,7 +1003,7 @@ func (s *Server) handleRunJUnitXML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -888,7 +1030,7 @@ func (s *Server) handleRunJUnitXML(w http.ResponseWriter, r *http.Request) {
 		FailedJobs: run.FailedJobs,
 	}, jJobs)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 
@@ -912,7 +1054,7 @@ func (s *Server) handleSuiteAnalytics(w http.ResponseWriter, r *http.Request) {
 		WHERE suite_id = $1 AND status IN ('passed', 'failed')
 		ORDER BY created_at DESC LIMIT 20`, suiteID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer trendRows.Close()
@@ -952,7 +1094,7 @@ func (s *Server) handleSuiteAnalytics(w http.ResponseWriter, r *http.Request) {
 		GROUP BY shard_key, viewport_name
 		ORDER BY flaky_runs DESC, failed_runs DESC, shard_key ASC`, suiteID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.internalError(w, r, err)
 		return
 	}
 	defer shardRows.Close()

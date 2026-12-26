@@ -23,6 +23,7 @@ import (
 	"github.com/caodinhluong/specwatch/control-plane/internal/db"
 	"github.com/caodinhluong/specwatch/control-plane/internal/demo"
 	"github.com/caodinhluong/specwatch/control-plane/internal/matrix"
+	"github.com/caodinhluong/specwatch/control-plane/internal/netguard"
 	"github.com/caodinhluong/specwatch/control-plane/internal/queue"
 	"github.com/caodinhluong/specwatch/control-plane/internal/storage"
 )
@@ -36,10 +37,49 @@ type testEnv struct {
 	viewTok  string
 }
 
-func setupIntegrationEnv(t *testing.T) *testEnv {
+// testPassword is the password the three seeded accounts get inside this test binary only.
+const testPassword = "integration-test-password"
+
+type envOpts struct {
+	cfg         func(*config.Config)
+	strictGuard bool
+}
+
+type envOpt func(*envOpts)
+
+// withCfg adjusts the configuration of one test's server (signup, demo mode, job lease timings...).
+func withCfg(fn func(*config.Config)) envOpt {
+	return func(o *envOpts) { o.cfg = fn }
+}
+
+// withStrictGuard uses the production default: no allow-listed internal hosts at all.
+func withStrictGuard() envOpt {
+	return func(o *envOpts) { o.strictGuard = true }
+}
+
+func setenvDefault(key, value string) {
+	if os.Getenv(key) == "" {
+		_ = os.Setenv(key, value)
+	}
+}
+
+func setupIntegrationEnv(t *testing.T, opts ...envOpt) *testEnv {
 	t.Helper()
 	ctx := context.Background()
-	cfg := config.Load()
+
+	var o envOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	// The server refuses to start without secrets; these values exist only inside the test process.
+	setenvDefault("JWT_SECRET", "integration-test-jwt-secret-0123456789abcdef")
+	setenvDefault("WORKER_TOKEN", "integration-test-worker-token")
+	setenvDefault("WEBHOOK_HMAC_SECRET", "integration-test-hmac-secret")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v (MINIO_ACCESS_KEY and MINIO_SECRET_KEY must match the MinIO started by `make infra-up`)", err)
+	}
 	if v := os.Getenv("TEST_DATABASE_URL"); v != "" {
 		cfg.DatabaseURL = v
 	}
@@ -48,6 +88,9 @@ func setupIntegrationEnv(t *testing.T) *testEnv {
 	}
 	if v := os.Getenv("TEST_MINIO_ENDPOINT"); v != "" {
 		cfg.MinioEndpoint = v
+	}
+	if o.cfg != nil {
+		o.cfg(&cfg)
 	}
 
 	pool, err := db.ConnectAndMigrate(ctx, cfg.DatabaseURL)
@@ -64,15 +107,23 @@ func setupIntegrationEnv(t *testing.T) *testEnv {
 		pool.Close()
 		t.Fatalf("queue.Connect: %v", err)
 	}
-	if err := demo.SeedDemoUsers(ctx, pool); err != nil {
+	if err := demo.SeedDemoUsers(ctx, pool, testPassword); err != nil {
 		t.Fatalf("SeedDemoUsers: %v", err)
 	}
 
+	// httptest servers listen on 127.0.0.1, so the default test guard allow-lists exactly that address.
+	// Everything else (other loopback addresses, private ranges, metadata endpoints) stays blocked.
+	guard := netguard.NewPolicy([]string{"127.0.0.1"})
+	if o.strictGuard {
+		guard = netguard.NewPolicy(nil)
+	}
 	srv := &api.Server{
-		Pool:   pool,
-		Broker: broker,
-		Store:  store,
-		Cfg:    cfg,
+		Pool:       pool,
+		Broker:     broker,
+		Store:      store,
+		Cfg:        cfg,
+		Guard:      guard,
+		HTTPClient: guard.HTTPClient(5 * time.Second),
 	}
 	httpSrv := httptest.NewServer(api.NewRouter(srv))
 
@@ -83,9 +134,9 @@ func setupIntegrationEnv(t *testing.T) *testEnv {
 	})
 
 	env := &testEnv{srv: srv, httpSrv: httpSrv, client: httpSrv.Client()}
-	env.ownerTok = env.login(t, "owner@specwatch.dev", "specwatch123")
-	env.revTok = env.login(t, "reviewer@specwatch.dev", "specwatch123")
-	env.viewTok = env.login(t, "viewer@specwatch.dev", "specwatch123")
+	env.ownerTok = env.login(t, "owner@specwatch.dev", testPassword)
+	env.revTok = env.login(t, "reviewer@specwatch.dev", testPassword)
+	env.viewTok = env.login(t, "viewer@specwatch.dev", testPassword)
 	return env
 }
 
@@ -329,23 +380,30 @@ func TestIntegrationFullPipelineBaselinesRollbackSSEWebhookAndJUnit(t *testing.T
 	for _, j := range detail1.Jobs {
 		baseKey := fmt.Sprintf("baselines/%s/%s.png", suiteID, j.ShardKey)
 		actKey := fmt.Sprintf("runs/%s/%s/actual.png", run1.RunID, j.ShardKey)
-		_ = env.srv.Store.PutBytes(ctx, baseKey, v1Bytes, "image/png")
+		// Only the run artifact is uploaded (that is all a worker may write). The canonical baseline and its
+		// v1 archive must be created by the control plane when the job passes.
 		_ = env.srv.Store.PutBytes(ctx, actKey, v1Bytes, "image/png")
 
 		cResp, _ := env.doJSON(t, http.MethodPost, "/v1/internal/jobs/"+j.ID+"/complete", "", env.srv.Cfg.WorkerToken, map[string]any{
-			"status":               "passed",
-			"durationMs":           420,
-			"attemptCount":         2,
-			"isFlaky":              j.ShardKey == "pro__mobile",
-			"baselineS3Key":        baseKey,
-			"actualS3Key":          actKey,
-			"baselineBootstrapped": true,
-			"width":                1280,
-			"height":               800,
-			"workerId":             "int-worker-1",
+			"status":       "passed",
+			"durationMs":   420,
+			"attemptCount": 2,
+			"isFlaky":      j.ShardKey == "pro__mobile",
+			"actualS3Key":  actKey,
+			"width":        1280,
+			"height":       2400,
+			"workerId":     "int-worker-1",
 		})
 		if cResp.StatusCode != 200 {
 			t.Fatalf("complete job failed: %d", cResp.StatusCode)
+		}
+		gotBase, _, err := env.srv.Store.GetBytes(ctx, baseKey)
+		if err != nil || !bytes.Equal(gotBase, v1Bytes) {
+			t.Fatalf("control plane did not bootstrap canonical baseline %s: err=%v", baseKey, err)
+		}
+		gotV1, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s/v1.png", suiteID, j.ShardKey))
+		if err != nil || !bytes.Equal(gotV1, v1Bytes) {
+			t.Fatalf("control plane did not archive v1 for %s: err=%v", j.ShardKey, err)
 		}
 	}
 
@@ -598,7 +656,8 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 		t.Fatalf("unexpected stress rollup: %+v", finalRun.Run)
 	}
 
-	// 2. Fire 10 concurrent baseline approvals on the SAME shard -> verify monotonic v1..v10 with zero errors!
+	// 2. Fire 10 concurrent baseline approvals on the SAME shard. The shard already has v1 (bootstrapped by the
+	// control plane when its job passed), so the approvals must produce exactly v2..v11 with zero errors.
 	targetJob := detail.Jobs[0]
 	var awg sync.WaitGroup
 	aErrs := make(chan error, 10)
@@ -628,13 +687,24 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 		t.Fatalf("concurrent baseline approve error: %v", e)
 	}
 
-	var verCount, maxVer int
+	var verCount, maxVer, curVer int
 	_ = env.srv.Pool.QueryRow(ctx, `
 		SELECT COUNT(*)::int, COALESCE(MAX(version_num), 0)::int
 		FROM baseline_versions WHERE suite_id = $1 AND shard_key = $2`,
 		suiteID, targetJob.ShardKey,
 	).Scan(&verCount, &maxVer)
-	if verCount != 10 || maxVer != 10 {
-		t.Fatalf("expected strictly 10 monotonic baseline versions (1..10), got count=%d max=%d", verCount, maxVer)
+	_ = env.srv.Pool.QueryRow(ctx, `
+		SELECT current_version FROM visual_baselines WHERE suite_id = $1 AND shard_key = $2`,
+		suiteID, targetJob.ShardKey,
+	).Scan(&curVer)
+	if verCount != 11 || maxVer != 11 || curVer != 11 {
+		t.Fatalf("expected 11 gapless baseline versions (bootstrap v1 + 10 approvals), got count=%d max=%d current=%d", verCount, maxVer, curVer)
+	}
+
+	// All 20 passed shards were bootstrapped concurrently: one baseline row each, none for the 4 visual_diff shards.
+	var baselineRows int
+	_ = env.srv.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM visual_baselines WHERE suite_id = $1`, suiteID).Scan(&baselineRows)
+	if baselineRows != 20 {
+		t.Fatalf("expected 20 bootstrapped baselines (one per passed shard), got %d", baselineRows)
 	}
 }
