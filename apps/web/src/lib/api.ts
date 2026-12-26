@@ -126,6 +126,12 @@ export interface JobExecution {
   baselineS3Key: string;
   actualS3Key: string;
   diffS3Key: string;
+  /** Short-lived signed URLs (relative to the API), "" when there is no image. See artifactUrl(). */
+  baselineUrl?: string;
+  actualUrl?: string;
+  diffUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
   diffPixels: number;
   totalPixels: number;
   diffRatioPct: number;
@@ -137,6 +143,7 @@ export interface BaselineVersionItem {
   id: string;
   versionNum: number;
   s3Key: string;
+  url?: string;
   approvedBy: string;
   note: string;
   createdAt: string;
@@ -145,6 +152,7 @@ export interface BaselineVersionItem {
 export interface BaselineItem {
   shardKey: string;
   s3Key: string;
+  url?: string;
   width: number;
   height: number;
   currentVersion: number;
@@ -210,7 +218,16 @@ export interface AuditLogItem {
   createdAt: string;
 }
 
+/** Public, unauthenticated: only what the sign-in screen needs. */
 export interface HealthInfo {
+  status: string;
+  version?: string;
+  demoMode?: boolean;
+  signupEnabled?: boolean;
+}
+
+/** Infrastructure details, for signed-in users only. */
+export interface SystemStatus {
   status: string;
   version?: string;
   postgres: string;
@@ -268,10 +285,14 @@ export const tokenStore = {
   },
 };
 
-export function artifactUrl(key: string, cacheBust?: string | number): string {
-  if (!key) return '';
-  const suffix = cacheBust ? `?v=${cacheBust}` : '';
-  return `${API_BASE}/v1/artifacts/${key}${suffix}`;
+/**
+ * Turns a signed artifact URL from the API (e.g. job.actualUrl, "/v1/artifacts/...?exp=...&sig=...") into
+ * an absolute one. Screenshots are no longer public: an URL cannot be built from an S3 key on the client,
+ * it has to come from an authenticated API response, and it expires after a few minutes.
+ */
+export function artifactUrl(signedPath: string | undefined | null): string {
+  if (!signedPath) return '';
+  return signedPath.startsWith('/') ? `${API_BASE}${signedPath}` : signedPath;
 }
 
 let refreshLock: Promise<boolean> | null = null;
@@ -345,6 +366,7 @@ async function req<T>(path: string, init?: RequestInit & { skipAuth?: boolean })
 
 export const api = {
   health: () => req<HealthInfo>('/health', { skipAuth: true }),
+  systemStatus: () => req<SystemStatus>('/v1/system/status'),
 
   // Auth
   login: (payload: { email: string; password: string }) =>
@@ -357,6 +379,13 @@ export const api = {
     req<{ user: AuthUser; accessToken: string; refreshToken: string }>('/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
+      skipAuth: true,
+    }),
+  /** Only exists while the server runs in demo mode (AUTO_SEED=true); see HealthInfo.demoMode. */
+  demoLogin: (role: UserRole) =>
+    req<{ user: AuthUser; accessToken: string; refreshToken: string }>('/v1/auth/demo-login', {
+      method: 'POST',
+      body: JSON.stringify({ role }),
       skipAuth: true,
     }),
   me: () => req<{ user: AuthUser }>('/v1/auth/me'),

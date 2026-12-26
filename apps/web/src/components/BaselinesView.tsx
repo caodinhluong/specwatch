@@ -114,7 +114,7 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
 
               <div className="h-44 bg-slate-950 border-b border-slate-800 overflow-hidden">
                 <img
-                  src={artifactUrl(b.s3Key, b.currentVersion)}
+                  src={artifactUrl(b.url)}
                   alt={b.shardKey}
                   className="h-full w-full object-cover object-top"
                 />

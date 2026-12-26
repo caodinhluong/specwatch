@@ -15,8 +15,10 @@ afterEach(() => {
 });
 
 describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
-  it('AuthGate performs 1-click Owner Demo login and persists JWT tokens', async () => {
-    const loginSpy = vi.spyOn(api, 'login').mockResolvedValue({
+  it('AuthGate offers 1-click demo login only when the server is in demo mode, and never sends a password for it', async () => {
+    vi.spyOn(api, 'health').mockResolvedValue({ status: 'ok', demoMode: true, signupEnabled: false });
+    const loginSpy = vi.spyOn(api, 'login');
+    const demoSpy = vi.spyOn(api, 'demoLogin').mockResolvedValue({
       user: { id: 'u1', email: 'owner@specwatch.dev', name: 'Alex Owner', role: 'owner' },
       accessToken: 'sw_acc_123',
       refreshToken: 'sw_ref_456',
@@ -24,17 +26,44 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     const onAuth = vi.fn();
 
     render(<AuthGate onAuthenticated={onAuth} />);
-    expect(screen.getByText('Owner Demo')).toBeInTheDocument();
+    expect(await screen.findByText('Owner Demo')).toBeInTheDocument();
     expect(screen.getByText('QA Reviewer Demo')).toBeInTheDocument();
+    // Self-registration is off on this server, so the tab is not offered.
+    expect(screen.queryByRole('button', { name: 'Register' })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Owner Demo'));
 
     await waitFor(() => expect(onAuth).toHaveBeenCalledTimes(1));
-    expect(loginSpy).toHaveBeenCalledWith({
-      email: 'owner@specwatch.dev',
-      password: 'specwatch123',
-    });
+    expect(demoSpy).toHaveBeenCalledWith('owner');
+    expect(loginSpy).not.toHaveBeenCalled();
     expect(tokenStore.getAccess()).toBe('sw_acc_123');
+  });
+
+  it('AuthGate on a normal server shows no demo accounts, no prefilled credentials, and signs in with what the user typed', async () => {
+    vi.spyOn(api, 'health').mockResolvedValue({ status: 'ok', demoMode: false, signupEnabled: true });
+    const loginSpy = vi.spyOn(api, 'login').mockResolvedValue({
+      user: { id: 'u2', email: 'qa@example.com', name: 'QA', role: 'viewer' },
+      accessToken: 'acc',
+      refreshToken: 'ref',
+    });
+    const onAuth = vi.fn();
+
+    const { container } = render(<AuthGate onAuthenticated={onAuth} />);
+    expect(await screen.findByRole('button', { name: 'Register' })).toBeInTheDocument();
+    expect(screen.queryByTestId('demo-accounts')).not.toBeInTheDocument();
+    expect(screen.queryByText('Owner Demo')).not.toBeInTheDocument();
+
+    const emailInput = container.querySelector('input[type="email"]') as HTMLInputElement;
+    const passwordInput = container.querySelector('input[type="password"]') as HTMLInputElement;
+    expect(emailInput.value).toBe('');
+    expect(passwordInput.value).toBe('');
+
+    fireEvent.change(emailInput, { target: { value: 'qa@example.com' } });
+    fireEvent.change(passwordInput, { target: { value: 'a-real-password' } });
+    fireEvent.submit(emailInput.closest('form')!);
+
+    await waitFor(() => expect(onAuth).toHaveBeenCalledTimes(1));
+    expect(loginSpy).toHaveBeenCalledWith({ email: 'qa@example.com', password: 'a-real-password' });
   });
 
   it('VisualDiffViewer switches across Split Slider & Onion Skin, displays Web Vitals/Masks/Flaky, and enforces RBAC on Approve', async () => {
@@ -67,6 +96,9 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
       baselineS3Key: 'baselines/s1/pro__desktop.png',
       actualS3Key: 'runs/run-1/pro__desktop/actual.png',
       diffS3Key: 'runs/run-1/pro__desktop/diff.png',
+      baselineUrl: '/v1/artifacts/baselines/s1/pro__desktop.png?exp=1900000000&sig=aa',
+      actualUrl: '/v1/artifacts/runs/run-1/pro__desktop/actual.png?exp=1900000000&sig=bb',
+      diffUrl: '/v1/artifacts/runs/run-1/pro__desktop/diff.png?exp=1900000000&sig=cc',
       diffPixels: 1500,
       totalPixels: 100000,
       diffRatioPct: 1.5,
@@ -74,9 +106,17 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
       workerId: 'worker-1',
     };
 
-    const { rerender } = render(
+    const { rerender, container } = render(
       <VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onApproved={onApproved} />,
     );
+
+    // Images are loaded through the signed URLs the API handed out, never from a guessable key.
+    const srcs = Array.from(container.querySelectorAll('img')).map((img) => img.getAttribute('src') || '');
+    expect(srcs.length).toBeGreaterThan(0);
+    for (const src of srcs) {
+      expect(src).toContain('/v1/artifacts/');
+      expect(src).toMatch(/[?&]sig=[a-c]{2}$/);
+    }
 
     expect(screen.getByText(/FLAKY \(passed on retry\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Load: 260ms/i)).toBeInTheDocument();
@@ -94,6 +134,20 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     // Viewer role has Approve disabled
     rerender(<VisualDiffViewer job={job} userRole="viewer" onClose={vi.fn()} onApproved={onApproved} />);
     expect(screen.getByRole('button', { name: /Approve as New Baseline/i })).toBeDisabled();
+
+    // A job whose functional steps failed is not offered for approval at all, whatever its pixel diff.
+    rerender(
+      <VisualDiffViewer job={{ ...job, status: 'failed' }} userRole="owner" onClose={vi.fn()} onApproved={onApproved} />,
+    );
+    expect(screen.queryByRole('button', { name: /Approve as New Baseline/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/cannot become a baseline/i)).toBeInTheDocument();
+
+    // A refusal from the server is shown instead of being swallowed.
+    approveSpy.mockRejectedValueOnce(new Error('only a visual_diff job can be approved'));
+    rerender(<VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onApproved={onApproved} />);
+    fireEvent.click(screen.getByRole('button', { name: /Approve as New Baseline/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('only a visual_diff job can be approved');
+    expect(onApproved).toHaveBeenCalledTimes(1);
   });
 
   it('SuiteBuilderModal creates a new suite with dynamic maskSelectors', async () => {
@@ -146,6 +200,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
         {
           shardKey: 'pro__desktop',
           s3Key: 'baselines/s1/pro__desktop.png',
+          url: '/v1/artifacts/baselines/s1/pro__desktop.png?exp=1900000000&sig=dd&v=2-1',
           width: 1280,
           height: 800,
           currentVersion: 2,

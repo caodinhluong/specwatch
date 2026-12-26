@@ -32,14 +32,18 @@ export function FleetWebhooksView({ suites, userRole }: Props) {
   }, [suites, suiteId]);
 
   const loadAll = useCallback(async () => {
-    const [wRes, lRes] = await Promise.all([api.listWorkers(), api.listAuditLogs()]);
+    // The audit trail lists every operator's e-mail address, so the API only serves it to admins.
+    const [wRes, lRes] = await Promise.all([
+      api.listWorkers(),
+      canAdmin ? api.listAuditLogs() : Promise.resolve({ logs: [] as AuditLogItem[] }),
+    ]);
     setWorkers(wRes.workers);
     setLogs(lRes.logs);
     if (suiteId) {
       const dRes = await api.listWebhookDeliveries(suiteId);
       setDeliveries(dRes.deliveries);
     }
-  }, [suiteId]);
+  }, [suiteId, canAdmin]);
 
   useEffect(() => {
     void loadAll();
