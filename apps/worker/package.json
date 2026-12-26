@@ -7,15 +7,15 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
-    "test": "vitest run tests/visual.test.ts",
-    "test:int": "RUN_INTEGRATION=true vitest run tests/chromium.int.test.ts",
+    "test": "vitest run",
+    "test:int": "RUN_INTEGRATION=true vitest run tests/chromium.int.test.ts tests/consumer.int.test.ts",
     "test:e2e": "tsx tests/specwatch.e2e.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.726.0",
     "nats": "^2.29.2",
     "pixelmatch": "^6.0.0",
-    "playwright": "^1.50.0",
+    "playwright": "1.66.1",
     "pngjs": "^7.0.0"
   },
   "devDependencies": {

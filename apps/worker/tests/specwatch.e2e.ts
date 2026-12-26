@@ -79,11 +79,30 @@ async function run() {
     console.log('  -> PASS: Regression Run detected live pixel diff & assertion failure via NATS + Chromium.');
 
     console.log('[E2E 3/3] Visual Diff Inspector (Split Slider + Onion Skin) + Approve Baseline + S3 Rollback + JUnit XML...');
-    // Click first shard card in the grid that shows pixel diff
-    const diffCard = page.locator('[data-testid^="shard-card-"]').filter({ hasText: 'pixel diff' }).first();
-    await diffCard.click();
+    // A shard whose assertion failed shows a pixel diff too, but its screenshot must not be promotable.
+    await page.locator('[data-testid="shard-card-pro-save20__desktop"]').click();
+    await page.getByText(/Visual & Assertion Inspector/i).waitFor({ timeout: 10_000 });
+    await page.getByText(/cannot become a baseline/i).waitFor({ timeout: 5_000 });
+    assert.equal(await page.getByRole('button', { name: /Approve as New Baseline/i }).count(), 0);
+    await page.getByRole('button', { name: /Close visual inspector/i }).click();
+
+    // A shard that only differs visually (all steps passed) is the one a reviewer approves.
+    await page.locator('[data-testid="shard-card-starter-standard__desktop"]').click();
 
     await page.getByText(/Visual & Assertion Inspector/i).waitFor({ timeout: 10_000 });
+    // Screenshots are served through signed URLs only: every image in the inspector must actually load,
+    // and the same object without its signature must be refused.
+    const images = await page.evaluate(async () => {
+      const imgs = Array.from(document.querySelectorAll('img')).filter((i) => i.src.includes('/v1/artifacts/'));
+      await Promise.all(imgs.map((i) => (i.complete ? null : new Promise((r) => i.addEventListener('load', r, { once: true })))));
+      const unsigned = imgs[0] ? await fetch(imgs[0].src.split('?')[0]!).then((r) => r.status) : 0;
+      return { count: imgs.length, loaded: imgs.filter((i) => i.naturalWidth > 0).length, signed: imgs.filter((i) => /[?&]sig=/.test(i.src)).length, unsigned };
+    });
+    assert.ok(images.count >= 2, `inspector should show baseline and actual images, found ${images.count}`);
+    assert.equal(images.loaded, images.count, 'every screenshot must load through its signed URL');
+    assert.equal(images.signed, images.count, 'every screenshot URL must carry a signature');
+    assert.equal(images.unsigned, 401, 'the same screenshot without a signature must be refused');
+
     await page.getByRole('button', { name: /Onion Skin/i }).click();
     await page.getByLabel('Onion skin opacity').waitFor({ timeout: 5_000 });
 
@@ -94,7 +113,7 @@ async function run() {
 
     // Verify Baselines & Rollback tab shows v2 active and rolls back to v1!
     await page.getByRole('button', { name: /Baselines & Rollback/i }).click();
-    await page.getByText('v2').first().waitFor({ timeout: 10_000 });
+    await page.getByText('v2', { exact: true }).first().waitFor({ timeout: 10_000 });
     await page.getByRole('button', { name: 'Rollback', exact: true }).first().click();
     await page.getByText(/Rolled back/i).waitFor({ timeout: 10_000 });
 

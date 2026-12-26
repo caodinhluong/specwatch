@@ -1,156 +1,120 @@
 import os from 'node:os';
-import { connect, StringCodec } from 'nats';
-import { chromium } from 'playwright';
+import { connect, type Consumer } from 'nats';
+import { launchGuardedBrowser } from './browser.js';
+import { loadConfig } from './config.js';
+import { createControlPlaneClient } from './controlPlane.js';
+import { EgressPolicy } from './egress.js';
+import { executePlaywrightShard } from './executor.js';
+import { handleDelivery } from './jobRunner.js';
+import { runPullLoop } from './pullLoop.js';
 import { ArtifactStorage } from './s3.js';
-import { executePlaywrightShard, type JobMessage } from './executor.js';
 
 const STREAM_NAME = 'SPECWATCH_JOBS';
 const CONSUMER_NAME = 'specwatch-playwright-workers';
 
-const natsUrl = process.env.NATS_URL || 'nats://localhost:4222';
-const controlPlaneUrl = (process.env.CONTROL_PLANE_URL || 'http://localhost:8080').replace(/\/$/, '');
-const workerToken = process.env.WORKER_TOKEN || 'specwatch-dev-worker-token';
-const workerId = process.env.WORKER_ID || `worker-${os.hostname()}-${process.pid}`;
-const concurrency = Math.max(1, Number(process.env.WORKER_CONCURRENCY || 2));
-
-const storage = new ArtifactStorage({
-  endpoint: process.env.MINIO_ENDPOINT || 'http://localhost:9000',
-  accessKey: process.env.MINIO_ACCESS_KEY || 'specwatch',
-  secretKey: process.env.MINIO_SECRET_KEY || 'specwatch_secret',
-  bucket: process.env.MINIO_BUCKET || 'specwatch-artifacts',
-});
-
-const sc = StringCodec();
-
-async function notifyControlPlane<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${controlPlaneUrl}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Worker-Token': workerToken,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`Control plane ${path} failed (${res.status}): ${text}`);
-  }
-  return (await res.json().catch(() => ({}))) as T;
-}
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 async function main() {
+  const cfg = loadConfig();
+  const policy = EgressPolicy.fromEnv(cfg.allowedTargetHosts);
+  const storage = new ArtifactStorage(cfg.minio);
+  const controlPlane = createControlPlaneClient(cfg.controlPlaneUrl, cfg.workerToken, cfg.workerId);
+
   console.log(
-    `[specwatch-worker] Starting ${workerId} (concurrency=${concurrency}) | nats=${natsUrl} | cp=${controlPlaneUrl}`,
+    `[specwatch-worker] Starting ${cfg.workerId} (concurrency=${cfg.concurrency}) | nats=${cfg.natsUrl} | cp=${cfg.controlPlaneUrl} | allowedTargetHosts=[${policy.allowList.join(', ')}]`,
   );
 
-  const nc = await connect({ servers: natsUrl, name: workerId, maxReconnectAttempts: -1 });
+  const nc = await connect({ servers: cfg.natsUrl, name: cfg.workerId, maxReconnectAttempts: -1 });
   const js = nc.jetstream();
 
-  let consumer = null;
-  for (let attempt = 1; attempt <= 20; attempt++) {
-    try {
-      consumer = await js.consumers.get(STREAM_NAME, CONSUMER_NAME);
-      break;
-    } catch {
-      console.log(`[specwatch-worker] Waiting for JetStream consumer (${attempt}/20)...`);
-      await new Promise((r) => setTimeout(r, 1500));
+  const getConsumer = async (attempts: number): Promise<Consumer> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await js.consumers.get(STREAM_NAME, CONSUMER_NAME);
+      } catch (err) {
+        if (attempt >= attempts) {
+          throw new Error(`JetStream consumer ${STREAM_NAME}/${CONSUMER_NAME} unavailable: ${err instanceof Error ? err.message : err}`);
+        }
+        console.log(`[specwatch-worker] Waiting for JetStream consumer (${attempt}/${attempts})...`);
+        await sleep(1500);
+      }
     }
-  }
-  if (!consumer) {
-    throw new Error(`JetStream consumer ${STREAM_NAME}/${CONSUMER_NAME} unavailable`);
-  }
-
-  const launchOpts: Parameters<typeof chromium.launch>[0] = {
-    headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox'],
   };
-  if (process.env.CHROMIUM_EXECUTABLE_PATH) {
-    launchOpts.executablePath = process.env.CHROMIUM_EXECUTABLE_PATH;
-  }
-  const browser = await chromium.launch(launchOpts);
+  let consumer = await getConsumer(20);
+
+  const guarded = await launchGuardedBrowser(policy, {
+    executablePath: cfg.chromiumExecutablePath,
+    log: (line) => console.warn(line),
+  });
+  const { browser } = guarded;
   const chromiumVersion = browser.version();
-  console.log(`[specwatch-worker] Chromium ${chromiumVersion} ready. Listening for sharded jobs...`);
+  console.log(`[specwatch-worker] Chromium ${chromiumVersion} ready behind egress proxy ${guarded.proxy.url}. Pulling jobs...`);
 
   const inFlight = new Set<Promise<void>>();
   let completedJobs = 0;
 
   const sendHeartbeat = () => {
-    void notifyControlPlane('/v1/internal/workers/heartbeat', {
-      workerId,
-      hostname: os.hostname(),
-      chromiumVersion,
-      concurrency,
-      inFlight: inFlight.size,
-      completedJobs,
-    }).catch((err) => {
-      console.warn('[specwatch-worker] Heartbeat failed:', err instanceof Error ? err.message : err);
-    });
+    void controlPlane
+      .workerHeartbeat({
+        hostname: os.hostname(),
+        chromiumVersion,
+        concurrency: cfg.concurrency,
+        inFlight: inFlight.size,
+        completedJobs,
+      })
+      .catch((err: unknown) => {
+        console.warn('[specwatch-worker] Heartbeat failed:', err instanceof Error ? err.message : err);
+      });
   };
-
   sendHeartbeat();
   const heartbeatTimer = setInterval(sendHeartbeat, 10_000);
 
-  let shuttingDown = false;
-  const shutdown = async () => {
-    shuttingDown = true;
-    clearInterval(heartbeatTimer);
-    await browser.close().catch(() => {});
-    await nc.drain().catch(() => {});
-    process.exit(0);
+  let stopping = false;
+  const shutdown = new AbortController();
+  const requestStop = (signal: string) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`[specwatch-worker] ${signal} received: no new jobs, waiting up to ${cfg.shutdownGraceSec}s for ${inFlight.size} in-flight job(s)`);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => requestStop('SIGINT'));
+  process.on('SIGTERM', () => requestStop('SIGTERM'));
 
-  const messages = await consumer.consume({ max_messages: concurrency });
+  const deps = {
+    controlPlane,
+    workerId: cfg.workerId,
+    jobDeadlineSec: cfg.jobDeadlineSec,
+    shutdownSignal: shutdown.signal,
+    execute: (job: Parameters<typeof executePlaywrightShard>[3], signal: AbortSignal) =>
+      executePlaywrightShard(browser, storage, cfg.workerId, job, signal),
+  };
 
-  for await (const msg of messages) {
-    if (shuttingDown) break;
+  await runPullLoop({
+    getConsumer: async () => {
+      // The control plane recreates the consumer when it restarts against an empty NATS.
+      consumer = await getConsumer(5).catch(() => consumer);
+      return consumer;
+    },
+    concurrency: cfg.concurrency,
+    shouldStop: () => stopping,
+    inFlight,
+    handle: async (msg) => {
+      const outcome = await handleDelivery(deps, msg);
+      if (outcome === 'completed' || outcome === 'timed-out' || outcome === 'failed-final') completedJobs++;
+    },
+  });
 
-    const task = (async () => {
-      let job: JobMessage;
-      try {
-        job = JSON.parse(sc.decode(msg.data)) as JobMessage;
-      } catch (err) {
-        console.error('[specwatch-worker] Malformed job payload, terminating message:', err);
-        msg.term();
-        return;
-      }
-
-      try {
-        const startAck = await notifyControlPlane<{ cancelled?: boolean }>(
-          `/v1/internal/jobs/${job.jobId}/start`,
-          { workerId },
-        );
-        if (startAck.cancelled) {
-          console.log(`[specwatch-worker] Skipping cancelled shard=${job.shardKey}`);
-          msg.ack();
-          return;
-        }
-
-        const report = await executePlaywrightShard(browser, storage, workerId, job);
-        await notifyControlPlane(`/v1/internal/jobs/${job.jobId}/complete`, report);
-        completedJobs++;
-        msg.ack();
-        console.log(
-          `[specwatch-worker] Completed shard=${job.shardKey} status=${report.status} attempts=${report.attemptCount} flaky=${report.isFlaky} diff=${report.diffRatioPct}% (${report.durationMs}ms)`,
-        );
-      } catch (err) {
-        console.error(`[specwatch-worker] Shard ${job.shardKey} error, NAK for retry:`, err);
-        msg.nak(3000);
-      }
-    })();
-
-    inFlight.add(task);
-    void task.finally(() => inFlight.delete(task));
-
-    if (inFlight.size >= concurrency) {
-      await Promise.race(inFlight);
-    }
-  }
+  // Graceful stop: let running jobs finish, then hand back whatever is left so another worker takes it.
+  const graceTimer = setTimeout(() => shutdown.abort(), cfg.shutdownGraceSec * 1000);
+  await Promise.allSettled([...inFlight]);
+  clearTimeout(graceTimer);
+  clearInterval(heartbeatTimer);
+  await guarded.close();
+  await nc.drain().catch(() => {});
+  console.log('[specwatch-worker] Shutdown complete.');
+  process.exit(0);
 }
 
 main().catch((err) => {
-  console.error('[specwatch-worker] Fatal error:', err);
+  console.error('[specwatch-worker] Fatal error:', err instanceof Error ? err.message : err);
   process.exit(1);
 });
