@@ -1,7 +1,7 @@
 # SpecWatch — Kết quả nâng cấp Đợt 1
 
 - **Ngày thực hiện:** 2026-12-26
-- **Nền:** commit `c967799` (nhánh `main`). Thay đổi nằm trên nhánh `fix/phase-1-hardening`, 5 commit theo nhóm (control plane, worker, web, hạ tầng/CI, tài liệu): 41 tệp sửa và 19 tệp/thư mục mới. **Chưa đẩy lên remote, chưa gộp vào `main`.**
+- **Nền:** commit `c967799` (nhánh `main`). Thay đổi nằm trên nhánh `fix/phase-1-hardening`, pull request số 1 của repo, commit theo nhóm (control plane, worker, web, hạ tầng/CI, tài liệu, và một bản sửa sau lượt CI đầu). **Chưa gộp vào `main`.**
 - **Phạm vi:** Đợt 1 của [04-danh-gia-va-lo-trinh-nang-cap.md](04-danh-gia-va-lo-trinh-nang-cap.md) (R1-01 … R1-10).
 - Các báo cáo 01–04 mô tả mã tại `c967799`; tài liệu này ghi phần đã đổi so với mốc đó.
 
@@ -16,7 +16,7 @@
 | R1-05 | Không còn job kẹt (BUG-04) | **Xong** | `TestIntegrationReaperResolvesStuckJobs`: chưa publish, mất message, worker chết, quá thời gian chạy, run đã huỷ; run kết thúc `failed` và webhook được gửi |
 | R1-06 | So ảnh đóng khi lỗi, vùng che đúng toạ độ (BUG-05, BUG-06) | **Xong** | `chromium.int.test.ts`: baseline mất / hỏng → `failed`; storage không tới được → ném lỗi; vùng che dưới màn hình sau khi cuộn → lệch 0 điểm ảnh, bỏ che → `visual_diff` |
 | R1-07 | Bootstrap baseline chỉ ở control plane, chỉ khi đạt (BUG-07, BUG-17) | **Xong** | `TestIntegrationBaselineBootstrapOnlyFromPassedJobs`: job hỏng không tạo baseline; hai lần hoàn tất đồng thời → đúng 1 `v1`, ảnh canonical trùng byte với `v1`; kích thước lưu là kích thước ảnh (1280×2400) |
-| R1-08 | Docker tái lập được, CI kiểm chứng (BUG-14, DEBT-06, DEBT-09) | **Xong một phần** | Image control plane và web đã build và chạy thử cục bộ (user không phải root); tag `mcr.microsoft.com/playwright:v1.66.1-noble` xác nhận tồn tại bằng `docker manifest inspect`; `npm ci --dry-run` khớp lock file. **Chưa build image worker cục bộ, chưa chạy workflow trên GitHub** (mục 5) |
+| R1-08 | Docker tái lập được, CI kiểm chứng (BUG-14, DEBT-06, DEBT-09) | **Xong** | CI trên GitHub (lượt 51961805093, 2026-12-26): cả 5 job đạt, gồm job `docker-images` build cả ba image từ lock file (image worker trên nền `playwright:v1.66.1-noble`) và job E2E toàn hệ thống. Cục bộ: image control plane và web build và chạy thử (user không phải root). Chưa chạy `docker compose up` trọn bộ (mục 5) |
 | R1-09 | Chạy lại đúng tham số (BUG-10, BUG-11) | **Xong** | `TestIntegrationRetryFailedKeepsVarOverrides`, unit test `expander_test.go` (trùng shard key, slug tiếng Việt, cấm `baseUrl`) |
 | R1-10 | Tài liệu khớp mã (DEBT-12) | **Xong** | `README.md`, `docs/architecture.md` (thêm ADR-09, ADR-10) sửa theo bảng mục 1 của báo cáo 04 |
 
@@ -81,12 +81,13 @@ Môi trường: máy không cài Go nên Go được build và test trong contai
 | Go unit + integration, có đo bao phủ | `go test -tags=integration -count=1 -cover ./...` | 7/7 gói đạt; 22 unit test + 13 integration test. Bao phủ: `api` 64,5 % (trước 52,1 %), `auth` 76,2 % (trước 57,8 %), `config` 92,3 %, `junit` 91,7 %, `matrix` 90,5 % (trước 87,3 %), `netguard` 91,1 %, `webhook` 84,8 % |
 | Go với race detector | `go test -race -tags=integration -count=1 ./...` | 7/7 gói đạt, không có cảnh báo data race |
 | Go tĩnh | `gofmt -l`, `go vet -tags=integration ./...`, `go mod tidy -diff` | Sạch |
-| Worker unit | `npm test` | 68/68 đạt (trước 4/4) |
+| Worker unit | `npm test` | 71/71 đạt (trước 4/4) |
 | Worker integration | `npm run test:int` | 6/6 đạt: 5 test Chromium thật + MinIO, 1 test NATS JetStream thật |
 | Worker tĩnh | `npm run typecheck`, `npm run build` | Sạch |
 | Web | `npm test`, `npm run typecheck`, `next build` | 5/5 component test đạt (trước 4/4); build đạt |
 | E2E toàn hệ thống | Control plane (binary build từ mã sau khi sửa) + worker + web chạy trên máy, `npm run test:e2e` | Đạt cả 3 chặng, chạy 2 lần trên cơ sở dữ liệu trống. Worker tắt êm khi nhận SIGTERM |
 | Docker | `docker build` cho `apps/control-plane` và `apps/web`; `docker compose config` | Hai image build được và khởi động được; compose hợp lệ khi có `.env`, báo lỗi rõ ràng khi thiếu secret |
+| CI trên GitHub | Workflow `CI` trên pull request số 1 | Lượt đầu: 3 job đạt, job worker hỏng, E2E bị bỏ qua (mục 3.3). Lượt sau khi sửa: 5/5 job đạt, gồm E2E và build ba image |
 
 ### 3.2 Kịch bản khai thác, trước và sau
 
@@ -110,6 +111,16 @@ Cùng một kịch bản hộp đen (12 yêu cầu HTTP mà người ngoài gử
 
 Với quyền `owner`, `targetOverrideUrl` tới `file://`, `[::1]`, `169.254.169.254`, `10.x` vẫn bị từ chối 400 (integration test). Phía worker, test Chromium thật xác nhận máy chủ "nội bộ" không nhận một yêu cầu nào dù bị gọi trực tiếp, qua chuyển hướng 302 từ trang được phép, hay qua `<img>`/`fetch` nhúng.
 
+### 3.3 Lượt CI đầu tiên và những gì nó bắt được
+
+Lượt CI đầu trên pull request hỏng ở job worker: cả 4 test Chromium + MinIO báo `NoSuchBucket`. Nguyên nhân có sẵn từ trước Đợt 1: job này chỉ khởi động MinIO, không có control plane, nên không ai tạo bucket. Cùng job đã hỏng trên `main` ngày 2026-12-23 với đúng lỗi này, kéo theo job E2E chưa từng chạy được trên GitHub. Trên máy tôi không thấy vì bucket đã được integration test Go tạo sẵn. Tái hiện cục bộ bằng MinIO trống rồi sửa:
+
+| Phát hiện | Sửa | Test |
+|---|---|---|
+| Bộ test Chromium phụ thuộc bucket do thành phần khác tạo | `chromium.int.test.ts` tự tạo bucket trước khi chạy | Chạy trên MinIO trống: 6/6 đạt |
+| Proxy egress không huỷ yêu cầu tới đích khi trình duyệt ngắt giữa chừng (job bị huỷ trên trang chậm giữ kết nối tới khi hết thời gian chờ) | `wk/egress.ts`: huỷ upstream khi phía trình duyệt đóng trước lúc trả xong | `egress.test.ts`: test mới, đỏ khi chưa sửa |
+| `isObjectNotFound` coi "thiếu bucket" (cũng là 404) như "thiếu baseline", biến lỗi triển khai thành kết luận `failed` | `wk/s3.ts`: `NoSuchBucket` là lỗi storage, được giao lại | `s3.test.ts`: test mới, đỏ khi chưa sửa |
+
 ## 4. Khác biệt so với lộ trình, có chủ đích
 
 | Lộ trình ghi | Đã làm | Lý do |
@@ -126,9 +137,9 @@ Với quyền `owner`, `targetOverrideUrl` tới `file://`, `[::1]`, `169.254.16
 
 | Hạng mục | Tình trạng |
 |---|---|
-| Đẩy lên remote, gộp vào `main` | Chưa làm. Đã commit cục bộ trên nhánh `fix/phase-1-hardening`; tệp `.git/index.lock` cũ (0 byte, 2026-12-24) đã được xoá theo yêu cầu trước khi commit |
-| Image worker | Chưa `docker build` cục bộ (image nền Playwright lớn); mới xác nhận tag tồn tại và `npm ci --dry-run` khớp lock file. Job CI `docker-images` sẽ kiểm |
-| Workflow GitHub Actions | Đã sửa và kiểm cú pháp YAML; chưa chạy trên GitHub |
+| Gộp vào `main` | Chưa làm; pull request số 1 đang mở, CI xanh. Tệp `.git/index.lock` cũ (0 byte, 2026-12-24) đã được xoá theo yêu cầu trước khi commit |
+| Image worker | Build được trong CI; chưa build và chạy thử trên máy cục bộ |
+| Chạy E2E qua image Docker | CI chạy E2E bằng tiến trình (binary Go, `node dist`, Next standalone), không qua ba image vừa build |
 | `docker compose up` toàn hệ thống | Chưa chạy trọn bộ bằng compose; E2E chạy bằng tiến trình trên máy với cùng cấu hình |
 | R1-04: SIGTERM giữa job trên NATS thật; job 150 giây | Chỉ có unit test cho nhánh tắt máy và test NATS thật với job dài 2,5 × `AckWait` (rút ngắn `AckWait` còn 1 giây) |
 | R1-02: "người vừa đăng ký gọi `approve-baseline` → 403" | Test khẳng định tài khoản tự đăng ký là `viewer` và bị 403 khi kích hoạt run; `approve-baseline` nằm cùng nhóm route cần `reviewer` nhưng chưa có khẳng định riêng |
@@ -152,6 +163,6 @@ Với quyền `owner`, `targetOverrideUrl` tới `file://`, `[::1]`, `169.254.16
 
 ## 7. Bước tiếp theo đề xuất
 
-1. Đẩy nhánh `fix/phase-1-hardening` lên và mở pull request để CI chạy thật, đặc biệt job `docker-images`.
+1. Xem lại và gộp pull request số 1 vào `main`.
 2. Chạy `make env && make up` một lần trên máy để xác nhận đường compose trọn vẹn, gồm cả image worker.
 3. Vào Đợt 2 theo thứ tự đã nêu ở báo cáo 04: R2-02 (migration có phiên bản) → R2-01 (baseline bất biến + con trỏ) → R2-12 (test "giết worker" trên hệ thống thật, hợp đồng message Go ↔ TypeScript).

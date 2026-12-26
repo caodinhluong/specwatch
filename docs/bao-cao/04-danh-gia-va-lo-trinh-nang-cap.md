@@ -315,7 +315,7 @@ Kích thước: **S** dưới 1 ngày, **M** 1–3 ngày, **L** trên 3 ngày, c
 
 ### Đợt 1 — Sửa cho đúng và an toàn
 
-**Trạng thái (2026-12-26):** R1-01, 02, 03, 05, 06, 07, 09, 10 xong; R1-04 xong, tiêu chí kiểm chứng đạt một phần; R1-08 xong một phần (chưa build image worker cục bộ, chưa chạy CI trên GitHub). Xem bảng mục 1 của báo cáo 05.
+**Trạng thái (2026-12-26):** R1-01, 02, 03, 05, 06, 07, 08, 09, 10 xong (CI trên GitHub xanh cả 5 job); R1-04 xong, tiêu chí kiểm chứng đạt một phần. Xem bảng mục 1 của báo cáo 05.
 
 | Mã | Mục tiêu | Tệp bị ảnh hưởng | Cách làm | Tiêu chí hoàn thành kiểm chứng được | Cỡ | Phụ thuộc |
 |---|---|---|---|---|:-:|---|

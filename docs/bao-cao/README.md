@@ -6,16 +6,17 @@
 
 ## Cập nhật sau Đợt 1 (2026-12-26)
 
-Đợt 1 của lộ trình đã được thực hiện trên nhánh `fix/phase-1-hardening` (5 commit trên `c967799`, chưa đẩy lên remote): 41 tệp sửa, 19 tệp/thư mục mới. Tóm tắt, chi tiết ở [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md):
+Đợt 1 của lộ trình đã được thực hiện trên nhánh `fix/phase-1-hardening` (pull request số 1, chưa gộp vào `main`): 41 tệp sửa, 19 tệp/thư mục mới. Tóm tắt, chi tiết ở [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md):
 
 | Hạng mục | Kết quả ngày 2026-12-26 |
 |---|---|
 | Go: unit + integration (`-tags=integration`), cả với `-race` | ĐẠT — 22 unit test + 13 integration test, 7/7 gói |
-| Worker: unit / integration (Chromium + MinIO + NATS thật) | ĐẠT — 68/68 và 6/6 |
+| Worker: unit / integration (Chromium + MinIO + NATS thật) | ĐẠT — 71/71 và 6/6 |
 | Web: component test, typecheck, build | ĐẠT — 5/5 |
 | E2E toàn hệ thống (control plane + worker + web, Chromium thật) | ĐẠT — 3 chặng |
 | Kịch bản khai thác 12 bước (SEC-01..05, 09) | Trước: 10/12 thành công. Sau: 0/12 |
-| Image Docker | Control plane và web build + chạy được; image worker chưa build cục bộ |
+| Image Docker | Cả ba image build được trong CI; control plane và web đã chạy thử cục bộ |
+| CI trên GitHub (pull request số 1) | ĐẠT — 5/5 job, gồm E2E toàn hệ thống |
 
 Trong "5 vấn đề lớn nhất" bên dưới, vấn đề 1, 2, 3 và 5 đã được xử lý; vấn đề 4 xử lý phần bootstrap và kiểm tra trạng thái khi duyệt, phần sao chép S3 trong transaction để lại cho Đợt 2 (R2-01). Dự án **vẫn chưa nên mở ra Internet**: còn thiếu giới hạn tần suất, xoay vòng refresh token, quản lý người dùng và cách ly worker (SEC-06, 07, 08, 10).
 

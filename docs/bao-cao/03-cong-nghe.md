@@ -1,6 +1,6 @@
 # SpecWatch — Báo cáo công nghệ
 
-> **Cập nhật 2026-12-26 — đã thực hiện Đợt 1.** Nội dung dưới đây mô tả mã tại commit `c967799`. Những phần đã thay đổi sau đó (chặn SSRF, secret bắt buộc, URL ảnh có chữ ký, máy trạng thái job có lease, reaper, proxy egress ở worker, so ảnh đóng khi lỗi, bootstrap baseline ở control plane, Docker/CI) được ghi trong [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md). Các thay đổi này nằm trên nhánh `fix/phase-1-hardening` (5 commit trên `c967799`), chưa đẩy lên remote.
+> **Cập nhật 2026-12-26 — đã thực hiện Đợt 1.** Nội dung dưới đây mô tả mã tại commit `c967799`. Những phần đã thay đổi sau đó (chặn SSRF, secret bắt buộc, URL ảnh có chữ ký, máy trạng thái job có lease, reaper, proxy egress ở worker, so ảnh đóng khi lỗi, bootstrap baseline ở control plane, Docker/CI) được ghi trong [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md). Các thay đổi này nằm trên nhánh `fix/phase-1-hardening` (pull request số 1), chưa gộp vào `main`.
 
 Phân tích tại commit `c967799`, ngày 2026-12-26. Phiên bản lấy từ manifest trong repo; cột "Đã khoá" là phiên bản trong `package-lock.json` (cũng là bản đang cài trong `node_modules` trên máy phân tích). Báo cáo không khẳng định phiên bản nào là mới nhất.
 
