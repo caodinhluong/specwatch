@@ -8,6 +8,8 @@ import {
 export function isObjectNotFound(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  // A missing bucket is also a 404, but it is a deployment fault, not a missing baseline.
+  if (e.name === 'NoSuchBucket' || e.Code === 'NoSuchBucket') return false;
   return e.name === 'NoSuchKey' || e.Code === 'NoSuchKey' || e.name === 'NotFound' || e.$metadata?.httpStatusCode === 404;
 }
 

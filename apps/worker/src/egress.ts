@@ -278,6 +278,11 @@ export async function startEgressProxy(
         if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
         res.end('SpecWatch egress proxy: upstream unreachable');
       });
+      // The browser went away (job aborted, context closed) before the answer was
+      // complete: stop talking to the target instead of holding the connection open.
+      res.on('close', () => {
+        if (!res.writableFinished) upstream.destroy();
+      });
       req.pipe(upstream);
     })();
   });

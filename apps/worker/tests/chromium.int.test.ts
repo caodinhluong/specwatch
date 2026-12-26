@@ -7,6 +7,7 @@ import type { Browser } from 'playwright';
 import { launchGuardedBrowser, type GuardedBrowser } from '../src/browser.js';
 import { EgressPolicy } from '../src/egress.js';
 import { executePlaywrightShard, JobAbortedError, type JobMessage } from '../src/executor.js';
+import { CreateBucketCommand, S3Client } from '@aws-sdk/client-s3';
 import { ArtifactStorage } from '../src/s3.js';
 
 const RUN_CHROMIUM_INT = process.env.RUN_INTEGRATION === 'true';
@@ -35,14 +36,34 @@ describe.skipIf(!RUN_CHROMIUM_INT)(
     let clockTick = 1;
     let flakeHits = 0;
 
-    const storage = new ArtifactStorage({
+    const minio = {
       endpoint: process.env.MINIO_ENDPOINT || 'http://localhost:9000',
       accessKey: process.env.MINIO_ACCESS_KEY || 'specwatch',
       secretKey: process.env.MINIO_SECRET_KEY || 'specwatch_secret',
       bucket: process.env.MINIO_BUCKET || 'specwatch-artifacts',
-    });
+    };
+    const storage = new ArtifactStorage(minio);
+
+    // In a deployment the control plane creates the bucket; this suite runs without one.
+    async function ensureBucket(): Promise<void> {
+      const client = new S3Client({
+        endpoint: minio.endpoint,
+        region: 'us-east-1',
+        forcePathStyle: true,
+        credentials: { accessKeyId: minio.accessKey, secretAccessKey: minio.secretKey },
+      });
+      try {
+        await client.send(new CreateBucketCommand({ Bucket: minio.bucket }));
+      } catch (err) {
+        const name = (err as { name?: string }).name;
+        if (name !== 'BucketAlreadyOwnedByYou' && name !== 'BucketAlreadyExists') throw err;
+      } finally {
+        client.destroy();
+      }
+    }
 
     beforeAll(async () => {
+      await ensureBucket();
       targetServer = http.createServer((req, res) => {
         const u = new URL(req.url || '/', 'http://127.0.0.1');
         if (u.pathname === '/redirect-internal') {
@@ -124,6 +145,9 @@ describe.skipIf(!RUN_CHROMIUM_INT)(
 
     afterAll(async () => {
       await guarded?.close();
+      // /slow answers 15 s late by design; do not wait for requests the tests abandoned.
+      targetServer?.closeAllConnections();
+      internalServer?.closeAllConnections();
       await new Promise<void>((resolve) => targetServer?.close(() => resolve()));
       await new Promise<void>((resolve) => internalServer?.close(() => resolve()));
     });

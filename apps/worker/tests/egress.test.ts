@@ -120,6 +120,7 @@ describe('egress proxy', () => {
   let target: http.Server;
   let targetPort = 0;
   let targetHits = 0;
+  let hangingClosed: Promise<void>;
   let proxy: EgressProxy;
   const logs: string[] = [];
 
@@ -161,7 +162,14 @@ describe('egress proxy', () => {
   }
 
   beforeAll(async () => {
+    let hangingClosedResolve: () => void = () => {};
+    hangingClosed = new Promise<void>((resolve) => (hangingClosedResolve = resolve));
     target = http.createServer((req, res) => {
+      if (req.url === '/hang') {
+        // Never answers; the test watches for the proxy dropping the connection.
+        res.on('close', () => hangingClosedResolve());
+        return;
+      }
       targetHits++;
       res.writeHead(200, { 'content-type': 'text/plain', [EGRESS_BLOCK_HEADER]: 'blocked' });
       res.end(`hello ${req.url} host=${req.headers.host}`);
@@ -200,6 +208,22 @@ describe('egress proxy', () => {
     expect((await viaProxy('http://[::1]:8222/varz')).status).toBe(403);
     expect(proxy.blockedCount()).toBe(before + 3);
     expect(logs.some((l) => l.includes('169.254.169.254'))).toBe(true);
+  });
+
+  it('drops the upstream request when the client disconnects before the answer', async () => {
+    const p = new URL(proxy.url);
+    const url = `http://127.0.0.1:${targetPort}/hang`;
+    const req = http.request({ host: p.hostname, port: Number(p.port), method: 'GET', path: url, headers: { host: new URL(url).host } });
+    req.on('error', () => {});
+    req.end();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    req.destroy();
+
+    const outcome = await Promise.race([
+      hangingClosed.then(() => 'closed'),
+      new Promise<string>((resolve) => setTimeout(() => resolve('still open'), 2000)),
+    ]);
+    expect(outcome).toBe('closed');
   });
 
   it('tunnels CONNECT to an allowed destination and refuses the rest', async () => {
