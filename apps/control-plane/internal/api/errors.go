@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -43,8 +43,15 @@ func decodeOptionalJSON(r *http.Request, dst any) error {
 // internalError logs the real cause and answers with a generic message plus the request id, so database and
 // storage error text never reaches API clients.
 func (s *Server) internalError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		// The caller left, which cancels our own work and usually causes the error. Nobody reads the answer, and
+		// one impatient caller is no failure of ours; many of them mean that something here is slow.
+		slog.WarnContext(r.Context(), "the caller left before the answer", "method", r.Method, "path", r.URL.Path, "error", err)
+		w.WriteHeader(statusClientClosedRequest)
+		return
+	}
 	reqID := middleware.GetReqID(r.Context())
-	log.Printf("[specwatch-cp] %s %s failed (request %s): %v", r.Method, r.URL.Path, reqID, err)
+	slog.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 	writeJSON(w, http.StatusInternalServerError, map[string]string{
 		"error":     "internal error",
 		"requestId": reqID,

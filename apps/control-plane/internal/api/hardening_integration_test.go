@@ -823,6 +823,14 @@ func TestIntegrationReaperResolvesStuckJobs(t *testing.T) {
 	defer hookSrv.Close()
 
 	suiteID := env.mustCreateSuite(t, map[string]any{"webhookUrl": hookSrv.URL})
+	counters := func() (reaped map[string]float64, failed float64) {
+		reaped = map[string]float64{}
+		for _, action := range []string{"published", "timed_out", "requeued", "failed"} {
+			reaped[action] = env.metric(t, `specwatch_jobs_reaped_total{action="`+action+`"}`)
+		}
+		return reaped, env.metric(t, `specwatch_jobs_finished_total{status="failed"}`)
+	}
+	reapedBefore, failedBefore := counters()
 	reap := func() {
 		t.Helper()
 		if _, err := env.srv.ReapOnce(ctx); err != nil {
@@ -961,5 +969,17 @@ func TestIntegrationReaperResolvesStuckJobs(t *testing.T) {
 	reap()
 	if st := env.jobField(t, jobC.ID, "status"); st != "cancelled" {
 		t.Fatalf("reaper touched a cancelled job: %s", st)
+	}
+
+	// Everything above is visible in the metrics. Jobs of other tests may have been reaped as well.
+	reaped, failed := counters()
+	for action := range reaped {
+		reaped[action] -= reapedBefore[action]
+		if reaped[action] < 1 {
+			t.Errorf("reaper metric %q did not move", action)
+		}
+	}
+	if gaveUp := reaped["failed"] + reaped["timed_out"]; failed-failedBefore != gaveUp {
+		t.Errorf("%v jobs finished as failed, but the reaper gave up on %v", failed-failedBefore, gaveUp)
 	}
 }

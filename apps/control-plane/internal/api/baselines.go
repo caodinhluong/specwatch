@@ -432,6 +432,7 @@ func (s *Server) handleListBaselines(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 
+	//nolint:rowserrcheck // ForEachRow checks it
 	rows, err := s.Pool.Query(r.Context(), `
 		SELECT b.shard_key, b.current_version, b.updated_at,
 		       v.id, v.version_num, v.s3_key, v.width, v.height, v.approved_by, v.note, v.created_at

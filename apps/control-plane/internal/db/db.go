@@ -5,7 +5,7 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -100,7 +100,7 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version, name) VALUES ($1, $2)`, m.version, m.name); err != nil {
 				return fmt.Errorf("record migration %s: %w", m.name, err)
 			}
-			log.Printf("[specwatch-cp] applied database migration %s", m.name)
+			slog.InfoContext(ctx, "applied database migration", "name", m.name)
 		}
 		return nil
 	})

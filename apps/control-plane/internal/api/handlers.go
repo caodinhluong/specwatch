@@ -3,8 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,7 +18,7 @@ import (
 	"github.com/caodinhluong/specwatch/control-plane/internal/queue"
 	"github.com/caodinhluong/specwatch/control-plane/internal/storage"
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -32,6 +33,9 @@ type Server struct {
 	Guard *netguard.Policy
 	// HTTPClient delivers outgoing webhooks. When nil, a client derived from Guard is used.
 	HTTPClient *http.Client
+	// Stopping is closed when the process shuts down. Responses that would otherwise stay open for a long time
+	// end then, so that they do not hold up the shutdown.
+	Stopping <-chan struct{}
 
 	limiter   rateLimiter
 	proxyHint sync.Once
@@ -58,8 +62,7 @@ const maxBodyBytes = 2 << 20
 
 func NewRouter(s *Server) http.Handler {
 	r := chi.NewRouter()
-	r.Use(middleware.RequestID)
-	r.Use(middleware.Recoverer)
+	r.Use(s.observe)
 	r.Use(corsMiddleware(s.Cfg.AllowedOrigins))
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +72,8 @@ func NewRouter(s *Server) http.Handler {
 	})
 
 	r.Get("/health", s.handleHealth)
+	r.Get("/healthz", handleLiveness)
+	r.Get("/readyz", s.handleReadiness)
 	if s.Cfg.AutoSeed {
 		// The sandbox page and the passwordless demo login exist only in demo mode.
 		r.Get("/demo-target", demo.ServeDemoTarget)
@@ -190,6 +195,7 @@ func corsMiddleware(allowedOrigins []string) func(http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 			}
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-SpecWatch-Signature-256")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
@@ -233,11 +239,12 @@ func insertAudit(ctx context.Context, db dbExecer, actorEmail, action, targetTyp
 // baselines call insertAudit inside their own transaction instead: they do not happen without a record.
 func (s *Server) recordAudit(ctx context.Context, actorEmail, action, targetType, targetID string, meta map[string]any) {
 	if err := insertAudit(ctx, s.Pool, actorEmail, action, targetType, targetID, meta); err != nil {
-		log.Printf("[specwatch-cp] audit %s on %s %s by %s was not recorded: %v", action, targetType, targetID, actorEmail, err)
+		slog.ErrorContext(ctx, "audit entry was not recorded", "action", action, "targetType", targetType, "targetId", targetID, "actor", actorEmail, "error", err)
 	}
 }
 
-// handleHealth is public and deliberately terse: liveness plus the two flags the login screen needs.
+// handleHealth is public and deliberately terse: the state plus the two flags the login screen needs. Probes
+// use /healthz and /readyz.
 // Bucket names, queue depth and worker counts moved to the authenticated /v1/system/status.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
@@ -246,15 +253,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	state := "ok"
 	if err := s.Pool.Ping(ctx); err != nil {
-		log.Printf("[specwatch-cp] health: postgres ping failed: %v", err)
+		slog.ErrorContext(ctx, "health check failed", "dependency", "postgres", "error", err)
 		status, state = http.StatusServiceUnavailable, "degraded"
 	} else if _, err := s.Broker.StreamStats(ctx); err != nil {
-		log.Printf("[specwatch-cp] health: jetstream check failed: %v", err)
+		slog.ErrorContext(ctx, "health check failed", "dependency", "nats", "error", err)
 		status, state = http.StatusServiceUnavailable, "degraded"
 	}
 	writeJSON(w, status, map[string]any{
 		"status":        state,
-		"version":       "2.1.0",
+		"version":       Version,
 		"demoMode":      s.Cfg.AutoSeed,
 		"signupEnabled": s.Cfg.AllowSignup,
 		"timestamp":     time.Now().UTC().Format(time.RFC3339),
@@ -271,11 +278,14 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var onlineWorkers int
-	_ = s.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM worker_heartbeats WHERE last_seen_at >= NOW() - INTERVAL '35 seconds'`).Scan(&onlineWorkers)
+	if err := s.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM worker_heartbeats WHERE last_seen_at >= NOW() - `+workerOnlineWindow).Scan(&onlineWorkers); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "ok",
-		"version":       "2.1.0",
+		"version":       Version,
 		"postgres":      "connected",
 		"jetstream":     natsStats,
 		"minio":         s.Store.Bucket,
@@ -321,9 +331,11 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.Stopping:
+			return
 		case <-pingTicker.C:
 			// The stream outlives the check made when it was opened: end it with the session.
-			if _, err := s.sessionUser(r.Context(), auth.UserFromContext(r.Context()).SessionID); err == errSignedOut {
+			if _, err := s.sessionUser(r.Context(), auth.UserFromContext(r.Context()).SessionID); errors.Is(err, errSignedOut) {
 				return
 			}
 			fmt.Fprintf(w, ": ping %d\n\n", time.Now().Unix())
@@ -371,24 +383,21 @@ func (s *Server) runDueScheduledSuites(ctx context.Context) {
 		)
 		RETURNING id`)
 	if err != nil {
-		log.Printf("[specwatch-cp] scheduler: claiming due suites failed: %v", err)
+		slog.ErrorContext(ctx, "scheduler: claiming due suites failed", "error", err)
 		return
 	}
-	var dueIDs []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			dueIDs = append(dueIDs, id)
-		}
+	dueIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		slog.ErrorContext(ctx, "scheduler: claiming due suites failed", "error", err)
+		return
 	}
-	rows.Close()
 
 	for _, suiteID := range dueIDs {
 		if _, _, err := s.triggerRunForSuite(ctx, suiteID, triggerRunReq{
 			TriggerSource: "scheduler",
 			GitBranch:     "scheduled",
 		}); err != nil {
-			log.Printf("[specwatch-cp] scheduler: suite %s was not triggered: %v", suiteID, err)
+			slog.ErrorContext(ctx, "scheduler: suite was not triggered", "suiteId", suiteID, "error", err)
 		}
 	}
 }
@@ -411,7 +420,7 @@ func EnsureBootstrapOwner(ctx context.Context, pool *pgxpool.Pool, cfg config.Co
 		return fmt.Errorf("bootstrap owner: %w", err)
 	}
 	if tag.RowsAffected() > 0 {
-		log.Printf("[specwatch-cp] Created bootstrap owner account %s", cfg.BootstrapOwnerEmail)
+		slog.InfoContext(ctx, "created the bootstrap owner account", "email", cfg.BootstrapOwnerEmail)
 	}
 	return nil
 }

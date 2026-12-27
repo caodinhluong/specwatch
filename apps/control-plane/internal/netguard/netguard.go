@@ -195,11 +195,11 @@ func (p *Policy) HTTPClient(timeout time.Duration) *http.Client {
 		Control: func(network, address string, _ syscall.RawConn) error {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
-				return fmt.Errorf("%w: %v", ErrBlocked, err)
+				return fmt.Errorf("%w: %w", ErrBlocked, err)
 			}
 			addr, err := netip.ParseAddr(host)
 			if err != nil {
-				return fmt.Errorf("%w: %v", ErrBlocked, err)
+				return fmt.Errorf("%w: %w", ErrBlocked, err)
 			}
 			if IsPublicAddr(addr) || p.hostAllowed(host, port) {
 				return nil

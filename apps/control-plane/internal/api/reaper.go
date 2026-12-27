@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -79,11 +79,11 @@ func (s *Server) StartReaper(ctx context.Context) {
 			stats, err := s.ReapOnce(tickCtx)
 			cancel()
 			if err != nil {
-				log.Printf("[specwatch-cp] reaper: %v", err)
+				slog.ErrorContext(ctx, "reaper failed", "error", err)
 			}
 			if stats.any() {
-				log.Printf("[specwatch-cp] reaper: published=%d timedOut=%d requeued=%d failed=%d",
-					stats.Published, stats.TimedOut, stats.Requeued, stats.Failed)
+				slog.WarnContext(ctx, "reaper acted on abandoned jobs", "published", stats.Published,
+					"timedOut", stats.TimedOut, "requeued", stats.Requeued, "failed", stats.Failed)
 			}
 		}
 	}
@@ -112,8 +112,13 @@ func collectReaped(rows pgx.Rows, err error) ([]reapedJob, error) {
 }
 
 // ReapOnce runs the four sweeps once. It is exported so tests can drive it deterministically.
-func (s *Server) ReapOnce(ctx context.Context) (ReaperStats, error) {
-	var stats ReaperStats
+func (s *Server) ReapOnce(ctx context.Context) (stats ReaperStats, err error) {
+	defer func() {
+		jobsReaped.Add(float64(stats.Published), "published")
+		jobsReaped.Add(float64(stats.TimedOut), "timed_out")
+		jobsReaped.Add(float64(stats.Requeued), "requeued")
+		jobsReaped.Add(float64(stats.Failed), "failed")
+	}()
 
 	// --- 1. unpublished ---------------------------------------------------------------------------------
 	// The 10 second floor leaves the request that created the run time to publish by itself.
@@ -239,9 +244,10 @@ func (s *Server) requeueOrFail(ctx context.Context, stats *ReaperStats, conditio
 // webhook a worker-reported failure would.
 func (s *Server) rollupReaped(ctx context.Context, jobs []reapedJob) {
 	for _, j := range jobs {
+		jobsFinished.Add(1, "failed")
 		tx, err := s.Pool.Begin(ctx)
 		if err != nil {
-			log.Printf("[specwatch-cp] reaper: rollup of run %s: %v", j.runID, err)
+			slog.ErrorContext(ctx, "reaper: updating the run failed", "runId", j.runID, "error", err)
 			continue
 		}
 		rollup, err := s.recomputeRunRollupTx(ctx, tx, j.runID)
@@ -250,7 +256,7 @@ func (s *Server) rollupReaped(ctx context.Context, jobs []reapedJob) {
 		}
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			log.Printf("[specwatch-cp] reaper: rollup of run %s: %v", j.runID, err)
+			slog.ErrorContext(ctx, "reaper: updating the run failed", "runId", j.runID, "error", err)
 			continue
 		}
 		s.announceRollup(j.suiteID, j.runID, j.id, "failed", map[string]any{"reaped": true}, rollup)

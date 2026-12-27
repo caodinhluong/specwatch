@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,7 +57,7 @@ func (s *Server) requireCIToken(next http.Handler) http.Handler {
 				RETURNING suite_id, name`, hashToken(token),
 			).Scan(&c.SuiteID, &c.TokenName)
 		}
-		if err == pgx.ErrNoRows {
+		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing, unknown or revoked CI token"})
 			return
 		}
@@ -153,6 +154,8 @@ func (s *Server) handleCIRunStatus(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.Stopping:
+			deadline = time.Now() // answer with the current state; the pipeline asks again
 		case <-time.After(time.Second):
 		}
 	}

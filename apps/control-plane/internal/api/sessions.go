@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"strings"
@@ -324,7 +324,7 @@ func (s *Server) refreshWithOlderToken(ctx context.Context, claims *auth.Claims)
 	if _, err := s.Pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, claims.Session); err != nil {
 		return u, 0, err
 	}
-	log.Printf("[specwatch-cp] an old refresh token of %s was used again; session %s was ended", u.Email, claims.Session)
+	slog.WarnContext(ctx, "an old refresh token was used again; the session was ended", "userId", u.ID, "sessionId", claims.Session)
 	s.recordAudit(ctx, u.Email, "session.token_reused", "user", u.ID, map[string]any{"sessionId": claims.Session})
 	return u, 0, errSignedOut
 }

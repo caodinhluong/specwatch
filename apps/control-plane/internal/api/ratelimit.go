@@ -1,7 +1,7 @@
 package api
 
 import (
-	"log"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -61,14 +61,15 @@ func (l *rateLimiter) take(key string, limit int, now time.Time) time.Duration {
 		return 0
 	}
 	if w.count == limit+1 {
-		log.Printf("[specwatch-cp] rate limit reached for %s", key)
+		kind, _, _ := strings.Cut(key, ":") // the rest is an address or somebody's e-mail
+		slog.Warn("sign-in limit reached", "limit", kind)
 	}
 	return w.ends.Sub(now)
 }
 
-// clientIP identifies the caller for rate limiting. X-Forwarded-For is written by the caller unless a proxy of
+// clientAddr is the address a request came from. X-Forwarded-For is written by the caller unless a proxy of
 // ours appended to it, so it is read only when the operator states how many such proxies there are.
-func clientIP(r *http.Request, trustedProxyHops int) string {
+func clientAddr(r *http.Request, trustedProxyHops int) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -81,6 +82,12 @@ func clientIP(r *http.Request, trustedProxyHops int) string {
 			}
 		}
 	}
+	return host
+}
+
+// clientIP identifies the caller for rate limiting.
+func clientIP(r *http.Request, trustedProxyHops int) string {
+	host := clientAddr(r, trustedProxyHops)
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		return host
@@ -100,6 +107,7 @@ func (s *Server) allow(w http.ResponseWriter, key string, limit int) bool {
 	if wait <= 0 {
 		return true
 	}
+	attemptsRefused.Add(1)
 	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
 	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts, try again in a minute"})
 	return false
@@ -110,7 +118,7 @@ func (s *Server) limitAuthAttempts(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.Cfg.TrustedProxyHops == 0 && r.Header.Get("X-Forwarded-For") != "" {
 			s.proxyHint.Do(func() {
-				log.Printf("[specwatch-cp] WARNING: a sign-in request carries X-Forwarded-For but TRUSTED_PROXY_HOPS is 0. If there is a reverse proxy in front, all users share one sign-in limit.")
+				slog.WarnContext(r.Context(), "a sign-in request carries X-Forwarded-For but TRUSTED_PROXY_HOPS is 0; if there is a reverse proxy in front, all users share one sign-in limit")
 			})
 		}
 		if s.allow(w, "auth:"+clientIP(r, s.Cfg.TrustedProxyHops), authAttemptsPerIP) {
