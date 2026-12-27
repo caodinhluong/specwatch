@@ -187,8 +187,57 @@ async function run() {
     }, API_URL);
     assert.equal(junitOk, true, 'JUnit XML endpoint must return valid XML');
 
+    // Accounts: invite a viewer, who chooses a password in another browser and is signed out when disabled.
+    await page.getByRole('button', { name: 'Team', exact: true }).click();
+    const viewerEmail = `viewer-${Date.now()}@example.com`;
+    await page.getByLabel('Email').fill(viewerEmail);
+    await page.getByLabel('Full name').fill('Invited Viewer');
+    await page.getByRole('button', { name: 'Create invitation' }).click();
+    const link = (await page.getByTestId('password-link').textContent())!.trim();
+
+    const guestCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const guest = await guestCtx.newPage();
+    const urls: string[] = [];
+    guest.on('request', (r) => urls.push(r.url()));
+    await guest.goto(link, { waitUntil: 'networkidle' });
+    await guest.getByLabel('Password').fill('a-password-for-e2e');
+    await guest.getByRole('button', { name: 'Save and sign in' }).click();
+    await guest.waitForSelector('[data-testid="live-sse-badge"]', { timeout: 15_000 });
+    assert.equal(await guest.getByRole('button', { name: 'Team', exact: true }).count(), 0, 'a viewer must not see accounts');
+    assert.ok(!guest.url().includes('setup='), 'the used link must leave the address bar');
+    assert.ok(
+      urls.every((u) => !/[?&]token=|swpw_/.test(u)),
+      'no credential may appear in a request URL',
+    );
+
+    // An expired access token is renewed without the user noticing.
+    await guest.evaluate(() => localStorage.setItem('specwatch_access_token', 'expired'));
+    await guest.reload();
+    await guest.waitForSelector('[data-testid="live-sse-badge"]', { timeout: 15_000 });
+
+    // A second tab signs in as somebody else: the first one follows instead of acting under the old name.
+    const secondTab = await guestCtx.newPage();
+    await secondTab.goto(link);
+    await secondTab.getByRole('link', { name: 'I already have a password' }).click();
+    await secondTab.getByText('Invited Viewer').waitFor({ timeout: 10_000 });
+    await secondTab.getByTitle('Sign out').click();
+    await guest.getByRole('button', { name: 'Sign In' }).waitFor({ timeout: 10_000 });
+    await secondTab.getByRole('button', { name: /QA Reviewer Demo/i }).click();
+    await guest.getByText('Minh QA Reviewer').waitFor({ timeout: 10_000 });
+    await secondTab.getByTitle('Sign out').click();
+    await secondTab.getByLabel('Email').fill(viewerEmail);
+    await secondTab.getByLabel('Password').fill('a-password-for-e2e');
+    await secondTab.getByRole('button', { name: 'Sign In' }).click();
+    await guest.getByText('Invited Viewer').waitFor({ timeout: 10_000 });
+    await secondTab.close();
+
+    page.once('dialog', (d) => void d.accept());
+    await page.getByRole('button', { name: `Disable ${viewerEmail}` }).click();
+    await guest.getByRole('button', { name: 'Sign In' }).waitFor({ timeout: 20_000 });
+    await guestCtx.close();
+
     await ctx.close();
-    console.log('  -> PASS: Visual Diff Inspector, Onion Skin, Reject/Approve, CI Gate, Rollback & JUnit XML verified!');
+    console.log('  -> PASS: Visual Diff Inspector, Onion Skin, Reject/Approve, CI Gate, Rollback, JUnit XML & Accounts verified!');
     console.log('\n[SPECWATCH E2E ALL 3 REAL BROWSER JOURNEYS PASSED!]');
   } finally {
     await browser.close();

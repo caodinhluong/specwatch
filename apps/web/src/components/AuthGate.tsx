@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from 'react';
 import { Lock, ScanEye, ShieldCheck, UserPlus } from 'lucide-react';
-import { api, tokenStore, type AuthUser, type UserRole } from '@/lib/api';
+import { MIN_PASSWORD_LENGTH, api, tokenStore, type AuthUser, type UserRole } from '@/lib/api';
 
 interface Props {
   onAuthenticated: (user: AuthUser) => void;
+  /** Token of a one-time link: the visitor chooses a password instead of signing in. */
+  setupToken?: string;
 }
 
 const DEMO_ACCOUNTS = [
@@ -32,8 +34,9 @@ const DEMO_ACCOUNTS = [
   },
 ] as const satisfies ReadonlyArray<{ label: string; role: string; demoRole: UserRole; email: string; badge: string }>;
 
-export function AuthGate({ onAuthenticated }: Props) {
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+export function AuthGate({ onAuthenticated, setupToken }: Props) {
+  const [tab, setMode] = useState<'login' | 'register'>('login');
+  const mode = setupToken ? 'setup' : tab;
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -79,6 +82,10 @@ export function AuthGate({ onAuthenticated }: Props) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (setupToken) {
+      await authenticate(() => api.setPassword(setupToken, password), 'The password was not saved');
+      return;
+    }
     if (mode === 'login' || !signupEnabled) {
       await authenticate(() => api.login({ email, password }), 'Login failed');
       return;
@@ -93,14 +100,22 @@ export function AuthGate({ onAuthenticated }: Props) {
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-500/40 bg-sky-500/15 text-sky-400">
             <ScanEye className="h-6 w-6" />
           </div>
-          <h1 className="text-2xl font-bold tracking-tight text-white">SpecWatch v2.0</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-white">SpecWatch</h1>
           <p className="text-xs text-slate-400">
             Distributed Playwright · Dynamic Masking · Live NATS SSE · RBAC
           </p>
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-5 shadow-2xl">
-          {signupEnabled && (
+          {setupToken && (
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-white">Choose your password</h2>
+              <p className="text-xs text-slate-400">
+                At least {MIN_PASSWORD_LENGTH} characters. You are signed in right after.
+              </p>
+            </div>
+          )}
+          {signupEnabled && !setupToken && (
           <div className="grid grid-cols-2 rounded-xl border border-slate-800 bg-slate-950 p-1">
             <button
               type="button"
@@ -141,9 +156,11 @@ export function AuthGate({ onAuthenticated }: Props) {
               </div>
             )}
 
+            {!setupToken && (
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Email</label>
+              <label htmlFor="auth-email" className="block text-xs text-slate-400 mb-1">Email</label>
               <input
+                id="auth-email"
                 type="email"
                 required
                 autoComplete="username"
@@ -152,14 +169,16 @@ export function AuthGate({ onAuthenticated }: Props) {
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
               />
             </div>
+            )}
 
             <div>
-              <label className="block text-xs text-slate-400 mb-1">Password</label>
+              <label htmlFor="auth-password" className="block text-xs text-slate-400 mb-1">Password</label>
               <input
+                id="auth-password"
                 type="password"
                 required
-                minLength={mode === 'register' ? 8 : 1}
-                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                minLength={mode === 'login' ? 1 : MIN_PASSWORD_LENGTH}
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:outline-none"
@@ -175,17 +194,24 @@ export function AuthGate({ onAuthenticated }: Props) {
               </div>
             )}
 
+            {setupToken && (
+              // Clearing the "#setup=" part is enough: the page listens to it.
+              <a href="#" className="block text-center text-xs text-slate-400 hover:text-slate-200">
+                I already have a password
+              </a>
+            )}
+
             <button
               type="submit"
               disabled={busy}
               className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
             >
               {mode === 'login' ? <Lock className="h-4 w-4" /> : <UserPlus className="h-4 w-4" />}
-              {busy ? 'Authenticating...' : mode === 'login' ? 'Sign In' : 'Create Account'}
+              {busy ? 'Authenticating...' : mode === 'login' ? 'Sign In' : mode === 'setup' ? 'Save and sign in' : 'Create Account'}
             </button>
           </form>
 
-          {demoMode && (
+          {demoMode && !setupToken && (
           <div className="border-t border-slate-800 pt-4 space-y-2.5" data-testid="demo-accounts">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />

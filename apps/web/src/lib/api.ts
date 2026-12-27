@@ -16,6 +16,22 @@ export interface AuthUser {
   createdAt?: string;
 }
 
+/** An account as an owner sees it. */
+export interface AccountItem extends AuthUser {
+  status: 'active' | 'invited' | 'disabled';
+  lastLoginAt: string | null;
+}
+
+/** One-time link with which a user chooses a password. */
+export interface PasswordLink {
+  token: string;
+  expiresAt: string;
+}
+
+export const MIN_PASSWORD_LENGTH = 12;
+
+type Session = { user: AuthUser; accessToken: string; refreshToken: string };
+
 export interface StepDef {
   action: string;
   target?: string;
@@ -267,6 +283,11 @@ export function canRole(role: UserRole | undefined, min: UserRole): boolean {
   return ROLE_RANK[role] >= ROLE_RANK[min];
 }
 
+/** True for a `storage` event in which another tab has changed the session. */
+export function isSessionChange(e: StorageEvent): boolean {
+  return e.key === null || e.key === ACCESS_KEY;
+}
+
 export const tokenStore = {
   getAccess(): string | null {
     try {
@@ -310,6 +331,9 @@ export function artifactUrl(signedPath: string | undefined | null): string {
   return signedPath.startsWith('/') ? `${API_BASE}${signedPath}` : signedPath;
 }
 
+/** Fired on window when the server has ended the session; the page then shows the sign-in screen. */
+export const SIGNED_OUT_EVENT = 'specwatch:signed-out';
+
 let refreshLock: Promise<boolean> | null = null;
 
 async function tryRefresh(): Promise<boolean> {
@@ -323,16 +347,14 @@ async function tryRefresh(): Promise<boolean> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refreshToken: rt }),
       });
-      if (!res.ok) {
-        tokenStore.clear();
-        return false;
-      }
-      const data = (await res.json()) as { accessToken?: string; refreshToken?: string };
-      if (data.accessToken && data.refreshToken) {
-        tokenStore.set(data.accessToken, data.refreshToken);
-        return true;
-      }
-      return false;
+      // Only a refusal ends the session. A server that is restarting must not sign everybody out.
+      if (res.status === 401 && tokenStore.getRefresh() === rt) tokenStore.clear();
+      if (!res.ok) return false;
+      const data = (await res.json()) as Session;
+      // Somebody signed in or out in another tab meanwhile: that decision stands.
+      if (tokenStore.getRefresh() !== rt) return tokenStore.getAccess() !== null;
+      tokenStore.set(data.accessToken, data.refreshToken);
+      return true;
     } catch {
       return false;
     } finally {
@@ -342,41 +364,80 @@ async function tryRefresh(): Promise<boolean> {
   return refreshLock;
 }
 
-async function req<T>(path: string, init?: RequestInit & { skipAuth?: boolean }): Promise<T> {
-  const buildHeaders = () => {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...((init?.headers as Record<string, string>) || {}),
-    };
-    const tok = tokenStore.getAccess();
-    if (!init?.skipAuth && tok) {
-      headers.Authorization = `Bearer ${tok}`;
-    }
-    return headers;
+/** fetch with the access token. Access tokens live for minutes, so an expired one is renewed and the call repeated. */
+async function authFetch(path: string, init?: RequestInit): Promise<Response> {
+  const send = (token: string | null) => {
+    const headers = new Headers(init?.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    return fetch(`${API_BASE}${path}`, { ...init, headers, cache: 'no-store' });
   };
-
-  let res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: buildHeaders(),
-    cache: 'no-store',
-  });
-
-  if (res.status === 401 && !init?.skipAuth && tokenStore.getRefresh()) {
-    const refreshed = await tryRefresh();
-    if (refreshed) {
-      res = await fetch(`${API_BASE}${path}`, {
-        ...init,
-        headers: buildHeaders(),
-        cache: 'no-store',
-      });
-    }
+  const used = tokenStore.getAccess();
+  let res = await send(used);
+  if (res.status === 401) {
+    // Another tab may have renewed the token already.
+    const current = tokenStore.getAccess();
+    if ((current && current !== used) || (await tryRefresh())) res = await send(tokenStore.getAccess());
   }
+  if (res.status === 401 && !tokenStore.getAccess()) window.dispatchEvent(new Event(SIGNED_OUT_EVENT));
+  return res;
+}
 
+async function req<T>(path: string, init?: RequestInit & { skipAuth?: boolean }): Promise<T> {
+  const { skipAuth, ...rest } = init ?? {};
+  const options = { ...rest, headers: { 'Content-Type': 'application/json' } };
+  const res = await (skipAuth
+    ? fetch(`${API_BASE}${path}`, { ...options, cache: 'no-store' })
+    : authFetch(path, options));
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
   }
   return data as T;
+}
+
+/**
+ * Follows the live event stream until the returned function is called, reconnecting when it drops. EventSource
+ * is not used because it cannot send the Authorization header and would put the token into the URL.
+ */
+export function openEventStream(onEvent: (type: string) => void, onStatus: (connected: boolean) => void): () => void {
+  const abort = new AbortController();
+  void (async () => {
+    let delayMs = 1000;
+    for (let reconnect = false; !abort.signal.aborted; reconnect = true) {
+      try {
+        const res = await authFetch('/v1/events/stream', { signal: abort.signal });
+        if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const lines = (pending + decoder.decode(value, { stream: true })).split('\n');
+          pending = lines.pop()!;
+          for (const line of lines) {
+            if (!line.startsWith('event: ')) continue;
+            const type = line.slice(7);
+            if (type === 'connected') {
+              delayMs = 1000;
+              onStatus(true);
+              // Whatever happened while the stream was down was missed.
+              if (reconnect) onEvent('reconnected');
+            } else {
+              onEvent(type);
+            }
+          }
+        }
+      } catch {
+        // Handled like a stream that ended: wait and connect again.
+      }
+      if (abort.signal.aborted) return;
+      onStatus(false);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, 30_000);
+    }
+  })();
+  return () => abort.abort();
 }
 
 export const api = {
@@ -385,25 +446,51 @@ export const api = {
 
   // Auth
   login: (payload: { email: string; password: string }) =>
-    req<{ user: AuthUser; accessToken: string; refreshToken: string }>('/v1/auth/login', {
+    req<Session>('/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify(payload),
       skipAuth: true,
     }),
   register: (payload: { email: string; password: string; name: string }) =>
-    req<{ user: AuthUser; accessToken: string; refreshToken: string }>('/v1/auth/register', {
+    req<Session>('/v1/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
       skipAuth: true,
     }),
   /** Only exists while the server runs in demo mode (AUTO_SEED=true); see HealthInfo.demoMode. */
   demoLogin: (role: UserRole) =>
-    req<{ user: AuthUser; accessToken: string; refreshToken: string }>('/v1/auth/demo-login', {
+    req<Session>('/v1/auth/demo-login', {
       method: 'POST',
       body: JSON.stringify({ role }),
       skipAuth: true,
     }),
   me: () => req<{ user: AuthUser }>('/v1/auth/me'),
+  logout: () =>
+    req<{ signedOut: boolean }>('/v1/auth/logout', { method: 'POST', signal: AbortSignal.timeout(5000) }),
+  /** Redeems a one-time link and signs in. */
+  setPassword: (token: string, password: string) =>
+    req<Session>('/v1/auth/set-password', {
+      method: 'POST',
+      body: JSON.stringify({ token, password }),
+      skipAuth: true,
+    }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    req<{ changed: boolean }>('/v1/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+
+  // Accounts (owner)
+  listUsers: () => req<{ users: AccountItem[] }>('/v1/users'),
+  inviteUser: (payload: { email: string; name: string; role: UserRole }) =>
+    req<{ user: AccountItem; passwordLink: PasswordLink }>('/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (id: string, payload: { role?: UserRole; disabled?: boolean }) =>
+    req<{ user: AccountItem }>(`/v1/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  createPasswordLink: (id: string) =>
+    req<{ passwordLink: PasswordLink }>(`/v1/users/${id}/password-link`, { method: 'POST' }),
 
   // Suites
   listSuites: () => req<{ suites: SuiteItem[] }>('/v1/suites'),
@@ -476,10 +563,7 @@ export const api = {
       skipped: Array<{ jobId: string; shardKey: string; reason: string }>;
     }>(`/v1/runs/${runId}/approve-all-diffs`, { method: 'POST' }),
   async downloadJUnitXML(runId: string): Promise<void> {
-    const tok = tokenStore.getAccess();
-    const res = await fetch(`${API_BASE}/v1/runs/${runId}/junit.xml`, {
-      headers: tok ? { Authorization: `Bearer ${tok}` } : {},
-    });
+    const res = await authFetch(`/v1/runs/${runId}/junit.xml`);
     if (!res.ok) throw new Error(`JUnit download failed (${res.status})`);
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -533,9 +617,4 @@ export const api = {
       { method: 'POST' },
     ),
   listAuditLogs: () => req<{ logs: AuditLogItem[] }>('/v1/audit-logs'),
-
-  getStreamUrl(): string {
-    const tok = tokenStore.getAccess() || '';
-    return `${API_BASE}/v1/events/stream?token=${encodeURIComponent(tok)}`;
-  },
 };

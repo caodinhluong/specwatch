@@ -7,7 +7,8 @@ import { VisualDiffViewer } from '@/components/VisualDiffViewer';
 import { SuiteBuilderModal } from '@/components/SuiteBuilderModal';
 import { BaselinesView } from '@/components/BaselinesView';
 import { CiSnippetModal } from '@/components/CiSnippetModal';
-import { api, tokenStore, type JobExecution, type SuiteItem } from '@/lib/api';
+import { TeamView } from '@/components/TeamView';
+import { api, tokenStore, type AccountItem, type JobExecution, type SuiteItem } from '@/lib/api';
 
 afterEach(() => {
   cleanup();
@@ -65,6 +66,51 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
 
     await waitFor(() => expect(onAuth).toHaveBeenCalledTimes(1));
     expect(loginSpy).toHaveBeenCalledWith({ email: 'qa@example.com', password: 'a-real-password' });
+  });
+
+  it('AuthGate redeems a one-time link with a new password and asks for nothing else', async () => {
+    vi.spyOn(api, 'health').mockResolvedValue({ status: 'ok', demoMode: true, signupEnabled: true });
+    const setSpy = vi.spyOn(api, 'setPassword').mockResolvedValue({
+      user: { id: 'u3', email: 'new@example.com', name: 'New', role: 'reviewer' },
+      accessToken: 'acc',
+      refreshToken: 'ref',
+    });
+    const onAuth = vi.fn();
+    render(<AuthGate setupToken="swpw_1" onAuthenticated={onAuth} />);
+    expect(screen.queryByLabelText('Email')).not.toBeInTheDocument();
+    const password = screen.getByLabelText('Password');
+    expect(password).toHaveAttribute('minlength', '12');
+    expect(screen.getByRole('link', { name: 'I already have a password' })).toHaveAttribute('href', '#');
+    fireEvent.change(password, { target: { value: 'a-long-password' } });
+    fireEvent.submit(password.closest('form')!);
+    await waitFor(() => expect(onAuth).toHaveBeenCalledTimes(1));
+    expect(setSpy).toHaveBeenCalledWith('swpw_1', 'a-long-password');
+    expect(screen.queryByRole('button', { name: 'Register' })).not.toBeInTheDocument();
+  });
+
+  it('TeamView invites with a one-time link, changes roles, and shows a refusal from the server', async () => {
+    const owner: AccountItem = { id: 'u1', email: 'o@example.com', name: 'Owner', role: 'owner', status: 'active', lastLoginAt: null };
+    const invited: AccountItem = { id: 'u2', email: 'n@example.com', name: 'New', role: 'reviewer', status: 'invited', lastLoginAt: null };
+    const link = { token: 'swpw_abc', expiresAt: '2026-12-30T10:00:00Z' };
+    vi.spyOn(api, 'listUsers').mockResolvedValueOnce({ users: [owner] }).mockResolvedValue({ users: [owner, invited] });
+    const inviteSpy = vi.spyOn(api, 'inviteUser').mockResolvedValue({ user: invited, passwordLink: link });
+    const updateSpy = vi.spyOn(api, 'updateUser').mockRejectedValue(new Error('this is the last active owner'));
+
+    render(<TeamView currentUserId="u1" onSelfChanged={vi.fn()} />);
+    expect(await screen.findByLabelText('Role of o@example.com')).toHaveValue('owner');
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'n@example.com' } });
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'New' } });
+    fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'reviewer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create invitation' }));
+    expect(await screen.findByTestId('password-link')).toHaveTextContent('/#setup=swpw_abc');
+    expect(inviteSpy).toHaveBeenCalledWith({ email: 'n@example.com', name: 'New', role: 'reviewer' });
+    expect(await screen.findByText('invited')).toBeInTheDocument();
+
+    await waitFor(() => expect(screen.getByLabelText('Role of o@example.com')).toBeEnabled());
+    fireEvent.change(screen.getByLabelText('Role of o@example.com'), { target: { value: 'viewer' } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('last active owner');
+    expect(updateSpy).toHaveBeenCalledWith('u1', { role: 'viewer' });
+    expect(screen.getByLabelText('Role of o@example.com')).toHaveValue('owner');
   });
 
   it('VisualDiffViewer switches across Split Slider & Onion Skin, displays Web Vitals/Masks/Flaky, and enforces RBAC on review decisions', async () => {
