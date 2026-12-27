@@ -25,21 +25,26 @@ type JobResult struct {
 	ErrorMessage string
 	IsFlaky      bool
 	AttemptCount int
+	// Set when a reviewer looked at the visual diff and rejected it.
+	RejectedBy    string
+	RejectionNote string
 }
 
 type xmlTestSuites struct {
-	XMLName xml.Name       `xml:"testsuites"`
-	Name    string         `xml:"name,attr"`
-	Tests   int            `xml:"tests,attr"`
-	Failures int           `xml:"failures,attr"`
-	Time    string         `xml:"time,attr"`
-	Suites  []xmlTestSuite `xml:"testsuite"`
+	XMLName  xml.Name       `xml:"testsuites"`
+	Name     string         `xml:"name,attr"`
+	Tests    int            `xml:"tests,attr"`
+	Failures int            `xml:"failures,attr"`
+	Skipped  int            `xml:"skipped,attr"`
+	Time     string         `xml:"time,attr"`
+	Suites   []xmlTestSuite `xml:"testsuite"`
 }
 
 type xmlTestSuite struct {
 	Name      string        `xml:"name,attr"`
 	Tests     int           `xml:"tests,attr"`
 	Failures  int           `xml:"failures,attr"`
+	Skipped   int           `xml:"skipped,attr"`
 	Timestamp string        `xml:"timestamp,attr"`
 	Time      string        `xml:"time,attr"`
 	Cases     []xmlTestCase `xml:"testcase"`
@@ -50,7 +55,12 @@ type xmlTestCase struct {
 	Name      string      `xml:"name,attr"`
 	Time      string      `xml:"time,attr"`
 	Failure   *xmlFailure `xml:"failure,omitempty"`
+	Skipped   *xmlSkipped `xml:"skipped,omitempty"`
 	SystemOut string      `xml:"system-out,omitempty"`
+}
+
+type xmlSkipped struct {
+	Message string `xml:"message,attr"`
 }
 
 type xmlFailure struct {
@@ -62,7 +72,7 @@ type xmlFailure struct {
 // BuildXML generates a CI-standard JUnit XML report for GitHub Actions, GitLab CI, and Jenkins.
 func BuildXML(run RunSummary, jobs []JobResult) ([]byte, error) {
 	totalMs := 0
-	failures := 0
+	failures, skipped := 0, 0
 	cases := make([]xmlTestCase, 0, len(jobs))
 
 	for _, j := range jobs {
@@ -89,12 +99,22 @@ func BuildXML(run RunSummary, jobs []JobResult) ([]byte, error) {
 			}
 		case "visual_diff":
 			failures++
-			msg := fmt.Sprintf("Visual regression detected: %.2f%% pixels changed", j.DiffRatioPct)
+			// "Nobody has looked yet" and "somebody looked and said no" call for different reactions.
+			kind := "VisualDiffUnreviewed"
+			msg := fmt.Sprintf("Visual change awaiting review: %.2f%% pixels changed", j.DiffRatioPct)
+			if j.RejectedBy != "" {
+				kind = "VisualDiffRejected"
+				msg = fmt.Sprintf("Visual change rejected by %s: %s", j.RejectedBy, j.RejectionNote)
+			}
 			tc.Failure = &xmlFailure{
-				Type:    "VisualRegression",
+				Type:    kind,
 				Message: msg,
 				Body:    fmt.Sprintf("shard=%s viewport=%s diff=%.2f%%", j.ShardKey, j.ViewportName, j.DiffRatioPct),
 			}
+		case "cancelled", "queued", "running":
+			// Without this a shard that never ran would be reported as a passing test.
+			skipped++
+			tc.Skipped = &xmlSkipped{Message: "shard did not finish: " + j.Status}
 		}
 		cases = append(cases, tc)
 	}
@@ -104,12 +124,14 @@ func BuildXML(run RunSummary, jobs []JobResult) ([]byte, error) {
 		Name:     fmt.Sprintf("SpecWatch Run %s", run.RunID),
 		Tests:    len(jobs),
 		Failures: failures,
+		Skipped:  skipped,
 		Time:     totalSec,
 		Suites: []xmlTestSuite{
 			{
 				Name:      run.SuiteName,
 				Tests:     len(jobs),
 				Failures:  failures,
+				Skipped:   skipped,
 				Timestamp: run.CreatedAt.UTC().Format(time.RFC3339),
 				Time:      totalSec,
 				Cases:     cases,

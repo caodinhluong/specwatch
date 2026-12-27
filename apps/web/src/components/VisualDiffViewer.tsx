@@ -25,16 +25,91 @@ interface Props {
   job: JobExecution | null;
   userRole?: UserRole;
   onClose: () => void;
-  onApproved: () => void;
+  onReviewed: () => void;
 }
 
-export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) {
+// Only a visual_diff job can be decided on: its steps all passed, only the picture differs.
+function ReviewBar({ job, canReview, onReviewed }: { job: JobExecution; canReview: boolean; onReviewed: () => void }) {
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState<'approve' | 'reject' | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  const decide = async (decision: 'approve' | 'reject') => {
+    if (!canReview) return;
+    setBusy(decision);
+    setReviewError(null);
+    try {
+      if (decision === 'approve') await api.approveBaseline(job.id, note.trim());
+      else await api.rejectDiff(job.id, note.trim());
+      setNote('');
+      onReviewed();
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : 'The decision was not saved');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (job.status !== 'visual_diff' && !job.review) return null;
+  return (
+    <div className="space-y-2 border-b border-slate-800 bg-slate-900/40 px-6 py-3 text-xs">
+      {job.review && (
+        <p
+          data-testid="review-decision"
+          className={job.review.decision === 'approved' ? 'text-emerald-300' : 'text-rose-300'}
+        >
+          <strong>{job.review.decision === 'approved' ? 'Approved' : 'Rejected'}</strong> by {job.review.reviewer} on{' '}
+          {new Date(job.review.createdAt).toLocaleString()}
+          {job.review.note && <>: {job.review.note}</>}
+        </p>
+      )}
+      {job.status === 'visual_diff' && job.actualS3Key && (
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            aria-label="Review note"
+            value={note}
+            maxLength={500}
+            disabled={!canReview || busy !== null}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="Note (required to reject)"
+            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-200 placeholder:text-slate-500 disabled:opacity-40"
+          />
+          <button
+            type="button"
+            disabled={busy !== null || !canReview || !note.trim()}
+            title={canReview ? 'Record this change as a regression' : 'Viewer role cannot review diffs'}
+            onClick={() => void decide('reject')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/50 bg-rose-500/15 px-3.5 py-2 font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+          >
+            <XCircle className="h-3.5 w-3.5" />
+            {busy === 'reject' ? 'Rejecting...' : 'Reject'}
+          </button>
+          <button
+            type="button"
+            disabled={busy !== null || !canReview}
+            title={canReview ? 'Make this screenshot the new baseline' : 'Viewer role cannot review diffs'}
+            onClick={() => void decide('approve')}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            {busy === 'approve' ? 'Approving...' : 'Approve as New Baseline'}
+          </button>
+        </div>
+      )}
+      {reviewError && (
+        <p role="alert" className="text-rose-300">
+          {reviewError}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) {
   const [mode, setMode] = useState<ViewMode>('slider');
   const [sliderPct, setSliderPct] = useState(50);
   const [onionOpacity, setOnionOpacity] = useState(50);
   const [showMasks, setShowMasks] = useState(true);
-  const [approving, setApproving] = useState(false);
-  const [approveError, setApproveError] = useState<string | null>(null);
 
   if (!job) return null;
 
@@ -44,20 +119,6 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
   const diffSrc = artifactUrl(job.diffUrl);
   const masks = job.maskedBoxes || [];
   const vitals = job.metrics || {};
-
-  const handleApprove = async () => {
-    if (!canReview) return;
-    setApproving(true);
-    setApproveError(null);
-    try {
-      await api.approveBaseline(job.id, 'Approved via Visual Diff Inspector');
-      onApproved();
-    } catch (err) {
-      setApproveError(err instanceof Error ? err.message : 'Approval failed');
-    } finally {
-      setApproving(false);
-    }
-  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
@@ -85,28 +146,10 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
           </div>
 
           <div className="flex items-center gap-2">
-            {approveError && (
-              <span role="alert" className="max-w-xs text-[11px] text-rose-300">
-                {approveError}
-              </span>
-            )}
             {job.status === 'failed' && job.actualS3Key && (
               <span className="max-w-xs text-[11px] text-amber-300">
                 Functional steps failed, so this screenshot cannot become a baseline.
               </span>
-            )}
-            {/* Only a job whose steps all passed can be promoted: a failed job's screenshot may be an error page. */}
-            {job.actualS3Key && job.status === 'visual_diff' && (
-              <button
-                type="button"
-                disabled={approving || !canReview}
-                title={canReview ? 'Promote actual screenshot to new canonical baseline' : 'Viewer role cannot approve baselines'}
-                onClick={() => void handleApprove()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                {approving ? 'Promoting...' : 'Approve as New Baseline'}
-              </button>
             )}
             <button
               type="button"
@@ -118,6 +161,9 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
             </button>
           </div>
         </div>
+
+        {/* Keyed by job: a half-written note or a late error must not carry over to another shard. */}
+        <ReviewBar key={job.id} job={job} canReview={canReview} onReviewed={onReviewed} />
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
@@ -204,7 +250,9 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
               {mode === 'slider' && baseSrc && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between text-xs text-slate-400">
-                    <span>Left: Baseline ({sliderPct}%)</span>
+                    <span>
+                      Left: Baseline{job.baselineVersion ? ` v${job.baselineVersion}` : ''} ({sliderPct}%)
+                    </span>
                     <input
                       aria-label="Split slider position"
                       type="range"
@@ -263,7 +311,9 @@ export function VisualDiffViewer({ job, userRole, onClose, onApproved }: Props) 
               {mode === 'side-by-side' && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <div className="space-y-1.5">
-                    <div className="text-xs font-semibold text-slate-400">Baseline (MinIO S3)</div>
+                    <div className="text-xs font-semibold text-slate-400">
+                      Baseline{job.baselineVersion ? ` v${job.baselineVersion}` : ''}
+                    </div>
                     {baseSrc ? (
                       <img src={baseSrc} alt="Baseline" className="w-full rounded-lg border border-slate-700" />
                     ) : (

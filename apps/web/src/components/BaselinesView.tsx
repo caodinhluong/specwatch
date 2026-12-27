@@ -47,7 +47,7 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
     setError(null);
     try {
       await api.rollbackBaseline(suiteId, shardKey, versionNum);
-      setNotice(`Rolled back ${shardKey} canonical baseline to v${versionNum} in MinIO S3.`);
+      setNotice(`Rolled back ${shardKey} to v${versionNum}. New runs are compared with it.`);
       await loadBaselines();
       onUpdated();
     } catch (err) {
@@ -62,7 +62,7 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-white">
           <ImageIcon className="h-4 w-4 text-sky-400" />
-          Canonical Baselines &amp; S3 Version Rollback
+          Baselines &amp; Version History
         </div>
         <select
           aria-label="Select suite for baselines"

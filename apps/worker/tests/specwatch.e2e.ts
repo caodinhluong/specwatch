@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 
 const API_URL = (process.env.E2E_API_URL || 'http://localhost:8080').replace(/\/$/, '');
@@ -28,6 +32,26 @@ async function waitForHttp(url: string, timeoutMs = 30_000): Promise<void> {
     await new Promise((r) => setTimeout(r, 400));
   }
   throw new Error(`Timed out waiting for ${url}`);
+}
+
+/** Runs the script block of the GitHub workflow exactly as the dashboard shows it. Resolves to its exit code. */
+async function runCiStep(workflow: string, token: string, dir: string): Promise<{ code: number | null; junit: string }> {
+  const block = workflow.split('run: |\n')[1]!.split('\n      - uses:')[0]!;
+  const script = block.replace(/^ {10}/gm, '');
+  const child = spawn('bash', ['-c', script], {
+    cwd: dir,
+    stdio: ['ignore', 'inherit', 'inherit'],
+    env: {
+      PATH: process.env.PATH,
+      SPECWATCH_URL: API_URL,
+      SPECWATCH_TOKEN: token,
+      GITHUB_SHA: '0123456789abcdef',
+      GITHUB_REF_NAME: '7/merge',
+      GITHUB_HEAD_REF: 'feat/"quoted" branch',
+    },
+  });
+  const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
+  return { code, junit: await readFile(join(dir, 'specwatch-junit.xml'), 'utf8') };
 }
 
 async function run() {
@@ -78,7 +102,7 @@ async function run() {
     );
     console.log('  -> PASS: Regression Run detected live pixel diff & assertion failure via NATS + Chromium.');
 
-    console.log('[E2E 3/3] Visual Diff Inspector (Split Slider + Onion Skin) + Approve Baseline + S3 Rollback + JUnit XML...');
+    console.log('[E2E 3/3] Visual Diff Inspector (Split Slider + Onion Skin) + Reject/Approve + CI Gate + Rollback + JUnit XML...');
     // A shard whose assertion failed shows a pixel diff too, but its screenshot must not be promotable.
     await page.locator('[data-testid="shard-card-pro-save20__desktop"]').click();
     await page.getByText(/Visual & Assertion Inspector/i).waitFor({ timeout: 10_000 });
@@ -106,16 +130,43 @@ async function run() {
     await page.getByRole('button', { name: /Onion Skin/i }).click();
     await page.getByLabel('Onion skin opacity').waitFor({ timeout: 5_000 });
 
-    // Approve baseline (creates v2 in baseline_versions!)
+    // Reject it first: the reason is recorded and shown, and the shard can still be approved afterwards.
+    await page.getByLabel('Review note').fill('button colour is wrong');
+    await page.getByRole('button', { name: 'Reject', exact: true }).click();
+    await page.getByTestId('review-decision').filter({ hasText: /Rejected by .*button colour is wrong/ }).waitFor({ timeout: 10_000 });
+
+    // Approve baseline (creates v2 in baseline_versions!). The inspector keeps showing the v1 it was compared with.
     await page.getByRole('button', { name: /Approve as New Baseline/i }).click();
-    await page.waitForTimeout(800);
+    await page.getByTestId('review-decision').filter({ hasText: /Approved by/ }).waitFor({ timeout: 10_000 });
+    await page.getByRole('button', { name: /Side-by-Side/i }).click();
+    await page.getByText('Baseline v1', { exact: true }).waitFor({ timeout: 5_000 });
     await page.getByRole('button', { name: /Close visual inspector/i }).click();
 
-    // Verify Baselines & Rollback tab shows v2 active and rolls back to v1!
-    await page.getByRole('button', { name: /Baselines & Rollback/i }).click();
-    await page.getByText('v2', { exact: true }).first().waitFor({ timeout: 10_000 });
-    await page.getByRole('button', { name: 'Rollback', exact: true }).first().click();
-    await page.getByText(/Rolled back/i).waitFor({ timeout: 10_000 });
+    // The CI gate, with the token and the workflow a user would copy. The stable page now differs from v2, so the
+    // step has to fail; after rolling back to v1 the same step has to pass.
+    await page.getByRole('button', { name: 'CI', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Create token' }).click();
+    const ciToken = (await page.getByTestId('new-ci-token').textContent())!;
+    const workflow = (await page.getByRole('dialog', { name: 'CI integration' }).locator('pre').textContent())!;
+    await page.getByRole('button', { name: 'Close CI integration' }).click();
+    const ciDir = await mkdtemp(join(tmpdir(), 'specwatch-ci-'));
+    try {
+      const blocked = await runCiStep(workflow, ciToken, ciDir);
+      assert.equal(blocked.code, 1, 'the CI step must fail while a visual change is unreviewed');
+      assert.match(blocked.junit, /VisualDiffUnreviewed/);
+
+      // Verify Baselines tab shows v2 active and rolls back to v1!
+      await page.getByRole('button', { name: /Baselines & Rollback/i }).click();
+      await page.getByText('v2', { exact: true }).first().waitFor({ timeout: 10_000 });
+      await page.getByRole('button', { name: 'Rollback', exact: true }).first().click();
+      await page.getByText(/Rolled back/i).waitFor({ timeout: 10_000 });
+
+      const green = await runCiStep(workflow, ciToken, ciDir);
+      assert.equal(green.code, 0, 'the CI step must pass once the baseline matches again');
+      assert.match(green.junit, /failures="0"/);
+    } finally {
+      await rm(ciDir, { recursive: true, force: true });
+    }
 
     // Verify Flakiness Analytics tab renders pass-rate trends & shard metrics
     await page.getByRole('button', { name: /Flakiness Analytics/i }).click();
@@ -137,7 +188,7 @@ async function run() {
     assert.equal(junitOk, true, 'JUnit XML endpoint must return valid XML');
 
     await ctx.close();
-    console.log('  -> PASS: Visual Diff Inspector, Onion Skin, Baseline v2 Approval, S3 Rollback & JUnit XML verified!');
+    console.log('  -> PASS: Visual Diff Inspector, Onion Skin, Reject/Approve, CI Gate, Rollback & JUnit XML verified!');
     console.log('\n[SPECWATCH E2E ALL 3 REAL BROWSER JOURNEYS PASSED!]');
   } finally {
     await browser.close();

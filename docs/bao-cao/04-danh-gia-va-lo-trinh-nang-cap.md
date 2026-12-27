@@ -4,7 +4,9 @@
 >
 > - **Đã sửa và có test:** SEC-01, SEC-02, SEC-03, SEC-04, SEC-05, SEC-09; BUG-01, BUG-02, BUG-03, BUG-04, BUG-05, BUG-06, BUG-07, BUG-10, BUG-11, BUG-14, BUG-17, BUG-18, BUG-23; DEBT-06, DEBT-09, DEBT-12.
 > - **Sửa một phần:** SEC-06, SEC-07 (giới hạn thân yêu cầu, CORS theo danh sách, token query chỉ cho SSE); BUG-09 (chỉ job `visual_diff`/`passed` được duyệt); BUG-19 (scheduler nhận suite bằng `SKIP LOCKED`, không nuốt lỗi); BUG-08 (hoàn tác đã có khoá; sao chép S3 vẫn trong transaction).
-> - **Chưa làm (Đợt 2 trở đi):** SEC-08, SEC-10; BUG-12, BUG-13, BUG-15, BUG-16, BUG-20, BUG-21, BUG-22; các mục DEBT còn lại.
+> - **Chưa làm (phần còn lại của Đợt 2 trở đi):** SEC-10; BUG-12, BUG-15, BUG-16, BUG-20, BUG-22; các mục DEBT còn lại.
+>
+> - **Đã xong ở Đợt 2 (R2-01, R2-02, R2-03, R2-06):** BUG-08, BUG-09, BUG-13, BUG-21; DEBT-01, DEBT-02; SEC-08 phần token theo suite và chống phát lại (secret webhook gửi đi vẫn lưu rõ). Xem [06-ket-qua-nang-cap-dot-2.md](06-ket-qua-nang-cap-dot-2.md).
 >
 > Chi tiết thay đổi, bằng chứng trước/sau, khác biệt so với lộ trình và phần chưa kiểm chứng: [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md). Mục 5 "Giới hạn của lần phân tích này" phản ánh thời điểm phân tích; nay Go test, integration test, E2E và build image control plane/web đều đã chạy được qua Docker.
 

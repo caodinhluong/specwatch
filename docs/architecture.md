@@ -44,20 +44,19 @@
 
 ---
 
-## ADR-05: Immutable S3 Baseline Versioning & Race-Free Rollback
+## ADR-05: Immutable Baselines and a Version Pointer
 
-**Context:** Reviewers occasionally approve a visual baseline by mistake and need instant rollback without re-running old Git commits. Furthermore, two reviewers clicking **Approve** concurrently on the same shard must never collide on `version_num`.
+**Context:** Reviewers occasionally approve a baseline by mistake and need an instant rollback. Two reviewers may decide on the same shard at the same moment. A baseline used to be an object overwritten in place next to a version archive, copied inside the database transaction: a crash could leave image and version number disagreeing, and an old run showed whatever the baseline had become since.
 
 **Decision:**
-- Acquire `SELECT pg_advisory_xact_lock(hashtext(suiteId || ':' || shardKey))` inside `promoteJobBaselineTx` before computing `COALESCE(MAX(version_num), 0) + 1`.
-- Perform two MinIO server-side `CopyObject` calls per approval:
-  1. `actual.png` → canonical `baselines/{suiteId}/{shardKey}.png` (read by workers)
-  2. `actual.png` → immutable archive `baselines/{suiteId}/{shardKey}/v{N}.png` (recorded in `baseline_versions`)
-- 1-click rollback (`POST /v1/suites/:id/baselines/:shardKey/rollback`) copies archived `v{N}.png` back over the canonical key and records a `baseline.rollback` event in `audit_logs`.
-- The first baseline (`v1`) is created by the control plane, never by a worker, and only when a job reports `passed`; it takes the same advisory lock, so concurrent first runs of a shard produce exactly one `v1`.
-- Only a `visual_diff` (or `passed`) job can be promoted; a job whose functional steps failed is refused with `409`.
-- Verified under Layer 4 Stress Testing: the contended shard is bootstrapped at `v1` and 10 concurrent approvals then produce gapless `v2..v11`.
-- Known limits: the canonical key is overwritten in place and the S3 copies are not part of the database transaction (roadmap R2-01).
+- Images are stored by content, `baselines/{suiteId}/{sha256}.png`, and never overwritten. `baseline_versions` is the append-only history. `visual_baselines.current_version` points at the version in force; a composite foreign key guarantees that this version exists.
+- The image is stored before the transaction opens. If the transaction then fails, an unreferenced object is left behind and nothing else. No row lock is held across a storage call.
+- `/start` records on the job which version it is compared with (`baseline_version`, `baseline_s3_key`). Approval requires a `visual_diff` job and that this version is still current, otherwise `409`. Approval does not touch those fields, so a run keeps showing what was reviewed.
+- Rollback only moves the pointer.
+- The first baseline is created by the control plane, never by a worker, and only from a `passed` job.
+- Every writer of a shard's baseline holds `pg_advisory_xact_lock(hashtextextended(suiteId || ':' || shardKey, 0))`. Lock order everywhere: jobs by `id`, baselines by `shard_key`, then the run.
+
+**Consequence:** of several approvals of one diff exactly one succeeds. A diff made against an older baseline has to be re-run before it can be approved. Unreferenced images are not cleaned up yet.
 
 ---
 
@@ -101,7 +100,7 @@
 
 **Decision:**
 - `POST /v1/internal/jobs/:id/start` is the only way a job becomes `running`. It succeeds from `queued`, for the worker that already owns the job, or when the previous owner's lease has expired; otherwise it answers `{skip: true}` and the worker acknowledges the message without opening a browser. The lease (`lease_expires_at`, default 60s) is renewed by `/heartbeat`, which answers `alive: false` once the job is cancelled, finished, taken over or past `JOB_MAX_RUNTIME_SEC`; the worker then closes the browser context. `/release` hands a job back to `queued`.
-- `/complete` accepts only `passed | failed | visual_diff`, only artifact keys under `runs/<runId>/`, and only once: a report for a job that is already terminal is acknowledged with `ignored: true` and changes nothing.
+- `/complete` accepts only `passed | failed | visual_diff`, only artifact keys under `runs/<runId>/`, only from the worker that owns the job, and only once: a report for a job that is already terminal or was taken over by another worker is acknowledged with `ignored: true` and changes nothing.
 - Each job row carries its own queue message (`message_json`) and `last_published_at`, written in the transaction that creates the run. Publishing happens after commit; a row whose `last_published_at` is still `NULL` is simply published later. Message ids are `jobId` for the first publish and `jobId:N` afterwards so JetStream's duplicate window never swallows a deliberate republish.
 - A reaper (`ReapOnce`, every `REAPER_TICK_SEC`) runs four sweeps with `FOR UPDATE SKIP LOCKED`: publish unpublished jobs; fail jobs running longer than the maximum runtime (`timeout`); re-queue or fail jobs whose lease expired with no takeover (`worker lost`); republish queued jobs whose message is gone while the consumer is idle. A job is republished at most `JOB_MAX_PUBLISHES` times, then failed, and the run is rolled up and its webhook sent like any other finished run.
 
@@ -120,3 +119,30 @@
 - `GET /v1/artifacts/<key>?exp=&sig=` serves an object only with a valid HMAC-SHA256 over `key` and `exp`, using a key derived from `JWT_SECRET`. Signed URLs are produced solely by authenticated API responses and expire after one to two `ARTIFACT_URL_TTL_SEC` windows.
 
 **Consequence:** testing an internal staging site is an explicit operator decision (one allow-list entry, set identically on the control plane and the workers). A user who holds a signed URL can pass it on until it expires.
+
+---
+
+## ADR-11: Versioned Schema Migrations
+
+**Context:** The schema was one idempotent script executed at every start. It could add columns but not change or constrain existing data, and nothing recorded which state a database was in.
+
+**Decision:**
+- Numbered SQL files are embedded in the binary and applied once each, in order, under an advisory lock, in one transaction with their entry in `schema_migrations`. This takes about 60 lines, so no migration library was added.
+- The first file is the old script, still idempotent, so a database of any earlier release starts from the same point as an empty one.
+- Statuses, roles and formats are protected by `CHECK` constraints. Values an earlier release may have stored are mapped to a safe one first (unknown job status to `failed`, unknown role to `viewer`).
+
+**Consequence:** a failed upgrade leaves the database as it was. Migrations go forward only; returning to an older release means restoring a backup.
+
+---
+
+## ADR-12: Review Decisions and the CI Gate
+
+**Context:** A diff could be approved but not rejected, so "nobody has looked" and "this is a bug" looked the same. The CI webhook started a run without any way to learn its result, and used one secret for every suite.
+
+**Decision:**
+- `job_reviews` stores every decision with reviewer and note; the latest one is in force. A rejected job stays `visual_diff`, so its run stays failed. Bulk approval never overrules a rejection.
+- A CI token belongs to one suite, is shown once and stored as a SHA-256 hash (it is 256 random bits, so a slow hash adds nothing). It opens only `/v1/ci/*`; a run of another suite is `404`. Because an admin creates the token, it may set `targetOverrideUrl`, which still passes the destination guard.
+- `GET /v1/ci/runs/:id?wait=` holds the request until the run has finished, at most 55 seconds. The generated workflow repeats it and exits non-zero unless the run passed.
+- The older webhook signs `<timestamp>.<body>` and refuses requests more than five minutes old.
+
+**Consequence:** a reviewer's approval turns the run green, and re-running the CI job starts a new run against the new baseline. Until then the pull request stays blocked.

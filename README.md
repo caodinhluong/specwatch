@@ -11,11 +11,13 @@ SpecWatch expands declarative E2E test specifications across **data matrices × 
 - **Go 1.23 Control Plane, Matrix Expander & 15-Action DSL:** Computes the Cartesian product of `dataset rows × viewports`, validates 15 Playwright actions (`goto`, `fill`, `click`, `selectOption`, `hover`, `press`, `waitForSelector`, `waitForTimeout`, `assertVisible`, `assertText`, `assertUrl`, `assertAttribute`, `assertCount`, `injectCss`, `screenshot`), interpolates `{{var}}` templates strictly, and rolls up parent run status atomically under PostgreSQL `SELECT ... FOR UPDATE` row locks.
 - **4-Tier RBAC Authentication & Worker Guard:** `scrypt` password hashing + HS256 JWT access/refresh tokens with role hierarchy (`viewer < reviewer < admin < owner`), and `X-Worker-Token` protection on internal worker callbacks. No secret has a built-in default: the control plane and the workers refuse to start without `JWT_SECRET` (≥ 32 chars), `WORKER_TOKEN`, `WEBHOOK_HMAC_SECRET` and the MinIO credentials. Self-registration is off unless `ALLOW_SIGNUP=true` and only ever creates viewers. A token in the query string is accepted by the SSE endpoint only.
 - **Dynamic Region Masking (`maskSelectors`) & Dimension-Safe Pixel Diffing:** Resolves CSS mask selectors in real Chromium, lets Playwright paint them out of the capture itself (`mask`, animations disabled, caret hidden) and paints the same boxes, in page coordinates, onto the baseline canvas after `(maxW × maxH)` normalization so moving clocks/timestamps/ads yield **`0.00%` false positives** while real unmasked regressions are flagged cleanly. The comparison fails closed: a baseline that is missing or unreadable fails the job, and a storage outage is retried rather than reported as a pass.
-- **Immutable Baseline Versioning & 1-Click S3 Rollback:** Serializes concurrent approvals per `(suiteId, shardKey)` using PostgreSQL `pg_advisory_xact_lock`, archives every promoted screenshot to `baselines/{suiteId}/{shardKey}/v{N}.png` in MinIO, and supports instant rollback to any historical version with audit trail logging.
+- **Immutable Baselines & 1-Click Rollback:** Baseline images are stored under their SHA-256 (`baselines/{suiteId}/{sha256}.png`) and never overwritten; `baseline_versions` is the history and `visual_baselines` only points at the version in force. Rolling back moves the pointer, so image and version number cannot disagree, and an old run always shows the baseline it was really compared with. An approval is refused with `409` if the baseline has changed since the diff was made.
+- **Review Workflow:** Reviewers approve a visual diff or reject it with a reason. Every decision is kept in `job_reviews`; runs show `unreviewed` / `rejected` / `approved`, and JUnit tells an unreviewed change from a rejected one.
+- **CI Gate:** A per-suite machine token (only its hash is stored, revocable) starts a run, waits for it with long polling and downloads the JUnit report. The dashboard generates a GitHub Actions job that fails until every shard has passed.
 - **Auto-Retry Flake Detection & Analytics:** Shards configured with `maxRetries` automatically retry transient failures in fresh browser contexts, tag recovered shards as **`isFlaky = true` (`attemptCount > 1`)**, and aggregate per-shard flake rate, pass-rate trend, and **p95 execution duration** (`PERCENTILE_CONT(0.95)`).
-- **Hybrid NATS JetStream + Real-Time NATS Core SSE:** Uses JetStream `WorkQueuePolicy` (`SPECWATCH_JOBS`, `AckExplicit`, `AckWait: 60s`, `MaxDeliver: 5`, `MaxAckPending: 256`, `Duplicates: 2m`) for horizontal shard dispatch — workers pull one message per free slot, extend the ack deadline while a job runs, and a control-plane reaper republishes or fails jobs that were lost, orphaned or overdue so a run always terminates — and NATS Core pub/sub (`specwatch.events`) to push live `run.created`, `job.started`, `job.completed`, and `baseline.updated` events to the Next.js 15 dashboard via `GET /v1/events/stream`.
+- **Hybrid NATS JetStream + Real-Time NATS Core SSE:** Uses JetStream `WorkQueuePolicy` (`SPECWATCH_JOBS`, `AckExplicit`, `AckWait: 60s`, `MaxDeliver: 5`, `MaxAckPending: 256`, `Duplicates: 2m`) for horizontal shard dispatch — workers pull one message per free slot, extend the ack deadline while a job runs, and a control-plane reaper republishes or fails jobs that were lost, orphaned or overdue so a run always terminates — and NATS Core pub/sub (`specwatch.events`) to push live `run.created`, `job.started`, `job.completed`, `job.reviewed`, and `baseline.updated` events to the Next.js 15 dashboard via `GET /v1/events/stream`.
 - **4-Mode Visual Diff Inspector & Run Operations:** Interactive **Split-Slider Curtain**, **Onion Skin Opacity Blend**, **Side-by-Side (3-up)**, and **Diff Heatmap** inspector with navigation-timing metrics (`TTFB`, `DCL`, `Load`, slow requests; not LCP/CLS/INP), **Bulk Approve All Diffs**, **Retry Failed Shards**, **Run Cancellation**, **Interval Scheduler** (fixed period in minutes), **JUnit XML Export**, and **Worker Fleet Heartbeat Monitor**.
-- **Outgoing Signed Webhooks & CI Triggers:** Inbound GitHub Actions trigger (`POST /v1/webhooks/ci`) verified with constant-time `X-SpecWatch-Signature-256`, plus outbound Slack Block Kit, Discord Embed, and Generic JSON alerts with persistent delivery audit logs (`webhook_deliveries`).
+- **Outgoing Signed Webhooks & CI Triggers:** Inbound GitHub Actions trigger (`POST /v1/webhooks/ci`) verified with constant-time `X-SpecWatch-Signature-256` over a timestamp and the body (requests older than 5 minutes are refused), plus outbound Slack Block Kit, Discord Embed, and Generic JSON alerts with persistent delivery audit logs (`webhook_deliveries`).
 - **Destination Guard (anti-SSRF):** Suite targets, `goto` steps, run overrides and webhook URLs must be `http(s)` and resolve only to public addresses unless the host is on the operator's `ALLOWED_TARGET_HOSTS` list. The control plane validates when a suite is saved and again when a run is triggered; each worker additionally routes all Chromium traffic through a local egress proxy that re-checks every request, redirect and subresource against the same list. Screenshots are served only through short-lived HMAC-signed URLs handed out by authenticated API responses.
 
 ---
@@ -26,18 +28,18 @@ SpecWatch expands declarative E2E test specifications across **data matrices × 
 flowchart LR
     UI["Next.js 15 Dashboard<br/>(RBAC · 4-Mode Diff · Fleet · Analytics)"] -->|"JWT REST API"| CP["Go 1.23 Control Plane<br/>(chi + pgx + Matrix + RBAC + Scheduler + Reaper)"]
     CP -.->|"GET /v1/events/stream<br/>(NATS Core SSE)"| UI
-    CI["GitHub Actions CI"] -->|"HMAC-SHA256 /v1/webhooks/ci<br/>GET /v1/runs/:id/junit.xml"| CP
+    CI["GitHub Actions CI"] -->|"CI token: POST /v1/ci/runs<br/>GET /v1/ci/runs/:id?wait="| CP
     CP -->|"Runs, Shards, Versions,<br/>Heartbeats, Audit Logs"| PG[("PostgreSQL 16<br/>(FOR UPDATE + Advisory Locks)")]
     CP -->|"JetStream SPECWATCH_JOBS<br/>+ Core specwatch.events"| NATS[("NATS 2.10<br/>JetStream + Core")]
     NATS -->|"Durable Pull Consumer<br/>(AckExplicit)"| W1["Playwright Worker 1<br/>(Chromium behind egress proxy<br/>+ Masking + Flake Retry)"]
     NATS -->|"Horizontal Scale"| W2["Playwright Worker N"]
-    W1 -->|"Upload actual/diff PNGs (runs/...)<br/>Download baseline PNG"| S3[("MinIO S3<br/>baselines/.../vN.png")]
+    W1 -->|"Upload actual/diff PNGs (runs/...)<br/>Download baseline PNG"| S3[("MinIO S3<br/>baselines/.../sha256.png")]
     W1 -->|"X-Worker-Token: start / heartbeat /<br/>release / complete + fleet heartbeats"| CP
     CP -->|"Signed Slack / Discord / Generic<br/>Webhooks"| WH["Alert Receivers"]
     CP --> S3
 ```
 
-Full architectural decision records (ADR-01 through ADR-10) are documented in [docs/architecture.md](docs/architecture.md).
+Full architectural decision records (ADR-01 through ADR-12) are documented in [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -62,20 +64,28 @@ Demo mode seeds two suites and three accounts and shows **1-click sign-in button
 
 | Role | Demo account | Permissions |
 |---|---|---|
-| **Owner** | `owner@specwatch.dev` | Full access: Suites CRUD, Webhooks, Audit Trail, Approvals, Rollbacks, delete suites |
-| **Reviewer** | `reviewer@specwatch.dev` | Trigger runs, cancel/retry shards, approve & rollback baselines |
+| **Owner** | `owner@specwatch.dev` | Full access: Suites CRUD, Webhooks, CI Tokens, Audit Trail, Approvals, Rollbacks, delete suites |
+| **Reviewer** | `reviewer@specwatch.dev` | Trigger runs, cancel/retry shards, approve & reject diffs, rollback baselines |
 | **Viewer** | `viewer@specwatch.dev` | Read-only runs, visual diffs, baselines, analytics, and JUnit XML |
 
 ### Running it for real
 
 Set `AUTO_SEED=false`, create the first owner with `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` (≥ 12 characters), and list the internal hosts your suites are allowed to open in `ALLOWED_TARGET_HOSTS` (same value for the control plane and the workers). There is currently no API to change a user's role; `admin` exists in the hierarchy but can only be assigned in the database.
 
+### Block pull requests on visual changes
+
+Click **CI** on a suite, create a token, store it as the repository secret `SPECWATCH_TOKEN` and copy the generated workflow. The job starts a run, waits for the result, uploads the JUnit report and fails if any shard did not pass. When the change is intended, approve it in the dashboard and re-run the job. The SpecWatch URL has to be reachable from the CI runner.
+
+### Upgrading
+
+The control plane migrates the database when it starts (`apps/control-plane/internal/db/migrations`, recorded in `schema_migrations`). Take a database backup first: the previous release cannot run on a migrated schema. Callers of `POST /v1/webhooks/ci` must now send `X-SpecWatch-Timestamp` and sign `<timestamp>.<body>`.
+
 ### Try the Full Workflow in 30 Seconds
 1. Open http://localhost:3000 and click **Owner Demo** to authenticate — the **`LIVE SSE`** badge illuminates immediately.
 2. Open **Worker Fleet & Webhooks** to confirm your live Playwright Chromium workers are reporting heartbeats (`ONLINE`).
 3. Click **Run Stable Matrix** on *Checkout & Pricing Data Matrix* → 4 parallel shards execute in Chromium with `[data-testid="live-clock"]` masked (`0.00%` diff despite a ticking clock). Because all four pass, the control plane promotes their screenshots to `v1` baselines in MinIO S3.
 4. Click **Inject Regression Run** → deterministic `variant=regression` shifts the layout, breaks the `SAVE20` discount assertion, and triggers a browser `console.error`. The two `pro-save20` shards end as `failed` (assertion), the two `starter-standard` shards as `visual_diff`.
-5. Click a `visual_diff` shard card to compare with **Split-Slider Curtain** or **Onion Skin**, inspect timing metrics & masked boxes, click **Approve as New Baseline** (creates `v2`), then visit **Baselines & Rollback** to roll back to `v1`. A shard whose steps failed cannot be approved.
+5. Click a `visual_diff` shard card to compare with **Split-Slider Curtain** or **Onion Skin**, inspect timing metrics & masked boxes, either **Reject** it with a note or click **Approve as New Baseline** (creates `v2`), then visit **Baselines & Rollback** to roll back to `v1`. A shard whose steps failed cannot be approved.
 
 ---
 
@@ -85,11 +95,11 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 
 | Layer | Scope & Stack | Command | Verified Result |
 |---|---|---|---|
-| **Layer 1: Unit** | Go (`auth`, `config`, `matrix`, `junit`, `netguard`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **22 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 91.7%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 76.2%`) |
-| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`) | `make test-web` | **5/5 component tests pass** |
-| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **13 Go integration tests + 6 worker integration tests pass** (`api` package coverage 64.5%): SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
-| **Layer 4: Concurrency Stress** | 24 parallel shard completions (`FOR UPDATE` rollup, 20 concurrent first-baseline bootstraps) + 10 concurrent baseline approvals on the same shard (`pg_advisory_xact_lock`); whole Go suite also run with `-race` | Included in `make test-go-int` | **Exact `24/24` rollup, 20 baselines bootstrapped, gapless `v1..v11` on the contended shard, no data race reported** |
-| **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, Baseline v2 approval, S3 rollback, Analytics & JUnit XML) |
+| **Layer 1: Unit** | Go (`auth`, `config`, `matrix`, `junit`, `netguard`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **22 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 76.2%`) |
+| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`) | `make test-web` | **7/7 component tests pass** |
+| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **22 Go integration tests + 6 worker integration tests pass**: migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
+| **Layer 4: Concurrency Stress** | 24 parallel shard completions (`FOR UPDATE` rollup, 20 concurrent first-baseline bootstraps) + 10 concurrent approvals of the same diff + bulk approvals, single approvals and rollbacks racing on 6 shards; whole Go suite also run with `-race` | Included in `make test-go-int` | **Exact `24/24` rollup, 20 baselines bootstrapped, 1 of 10 approvals wins, no deadlock, every version holds its own image, no data race reported** |
+| **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, reject, approve `v2`, the generated CI step exits 1 on an unreviewed change and 0 after the rollback, Analytics & JUnit XML) |
 
 ---
 
@@ -110,16 +120,21 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 | `GET /v1/runs`, `GET /v1/runs/:id` | Viewer+ | List runs and inspect sharded `job_executions` + Web Vitals + masks |
 | `POST /v1/runs/:id/cancel` | Reviewer+ | Cancel an active run: queued shards are skipped when delivered, running shards are stopped at their next heartbeat |
 | `POST /v1/runs/:id/retry-failed` | Reviewer+ | Spawn a targeted rerun for failed / visual-diff shards only, with the original run's `varOverrides` |
-| `POST /v1/runs/:id/approve-all-diffs` | Reviewer+ | Bulk promotion of all `visual_diff` shards in a run (one DB transaction; the S3 copies are not transactional) |
+| `POST /v1/runs/:id/approve-all-diffs` | Reviewer+ | Approve every diff of a run nobody has decided on, in one transaction. Rejected diffs are left alone; diffs whose baseline has changed are returned in `skipped` |
 | `GET /v1/runs/:id/junit.xml` | Viewer+ | Export CI-compatible JUnit XML test report |
-| `POST /v1/jobs/:id/approve-baseline` | Reviewer+ | Promote `actual.png` of a `visual_diff` job to canonical S3 baseline + archived `vN`; `409` for a job whose steps failed |
-| `GET /v1/suites/:id/baselines` | Viewer+ | List canonical baselines and version history |
-| `POST /v1/suites/:id/baselines/:shardKey/rollback` | Reviewer+ | Copy archived `vN.png` back to canonical baseline in MinIO S3 |
+| `POST /v1/jobs/:id/approve-baseline` | Reviewer+ | Make the screenshot of a `visual_diff` job the next baseline version (optional `note`); `409` for any other status or if the baseline has changed since |
+| `POST /v1/jobs/:id/reject` | Reviewer+ | Record a visual diff as a regression; `note` is required. The run stays `failed` |
+| `GET /v1/suites/:id/baselines` | Viewer+ | List the baselines in force and their version history |
+| `POST /v1/suites/:id/baselines/:shardKey/rollback` | Reviewer+ | Point the shard at an earlier version |
 | `GET /v1/suites/:id/analytics` | Viewer+ | Pass-rate trend, per-shard flakiness rate, and p95 latency breakdown |
 | `GET /v1/workers` | Viewer+ | Live Chromium worker fleet status & heartbeats |
 | `POST /v1/suites/:id/webhooks/test`, `GET /v1/suites/:id/webhooks/deliveries` | Admin / Viewer | Send signed test ping and inspect outgoing webhook delivery logs |
 | `GET /v1/audit-logs` | Admin+ | Governance audit trail (approvals, rollbacks, suite changes) |
-| `POST /v1/webhooks/ci` | HMAC-SHA256 | Trigger matrix runs from GitHub Actions (`X-SpecWatch-Signature-256`) |
+| `GET`, `POST /v1/suites/:id/ci-tokens`, `DELETE /v1/suites/:id/ci-tokens/:tokenId` | Admin+ | List, create (the token is returned once) and revoke CI tokens |
+| `POST /v1/ci/runs` | CI token | Start a run of the token's suite (`gitSha`, `gitBranch`, `targetOverrideUrl`, `varOverrides`) |
+| `GET /v1/ci/runs/:id?wait=<seconds>` | CI token | Run status; with `wait` (up to 55) it answers as soon as the run has finished |
+| `GET /v1/ci/runs/:id/junit.xml` | CI token | JUnit XML report; shards that never finished are `<skipped>` |
+| `POST /v1/webhooks/ci` | HMAC-SHA256 | Trigger a run of any suite with the deployment-wide secret: `X-SpecWatch-Timestamp` (Unix seconds) and `X-SpecWatch-Signature-256` over `<timestamp>.<body>` |
 | `GET /v1/artifacts/*?exp=&sig=` | Signed URL | Stream baseline, actual, and diff PNGs from MinIO S3. The URL comes from an authenticated API response (`baselineUrl` / `actualUrl` / `diffUrl` / `url`) and is valid for one to two `ARTIFACT_URL_TTL_SEC` windows (default 300 s) |
 | `POST /v1/internal/jobs/:id/start`, `/heartbeat`, `/release`, `/complete`; `POST /v1/internal/workers/heartbeat` | `X-Worker-Token` | Worker protocol: claim a job under a lease, renew it, hand it back, report the result once (idempotent) |
 

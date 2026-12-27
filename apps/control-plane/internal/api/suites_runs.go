@@ -5,9 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -524,18 +522,23 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 		}
 	}
 
-	baselines := map[string]string{}
-	bRows, err := s.Pool.Query(ctx, `SELECT shard_key, s3_key FROM visual_baselines WHERE suite_id = $1`, suiteID)
+	type baselineRef struct {
+		version *int
+		s3Key   string
+	}
+	baselines := map[string]baselineRef{}
+	bRows, err := s.Pool.Query(ctx, currentBaselineSQL, suiteID)
 	if err != nil {
 		return "", 0, err
 	}
-	for bRows.Next() {
-		var k, s3Key string
-		if bRows.Scan(&k, &s3Key) == nil {
-			baselines[k] = s3Key
-		}
+	var k string
+	var ref baselineRef
+	if _, err := pgx.ForEachRow(bRows, []any{&k, &ref.version, &ref.s3Key}, func() error {
+		baselines[k] = ref
+		return nil
+	}); err != nil {
+		return "", 0, err
 	}
-	bRows.Close()
 
 	triggerSource := req.TriggerSource
 	if triggerSource == "" {
@@ -582,7 +585,7 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 	outbox := make([]pending, 0, len(shards))
 	for _, sh := range shards {
 		varsB, _ := json.Marshal(sh.RowVars)
-		baselineKey := baselines[sh.ShardKey]
+		baseline := baselines[sh.ShardKey]
 		jobID := uuid.NewString()
 		payload, err := json.Marshal(queue.JobMessage{
 			JobID:            jobID,
@@ -595,7 +598,7 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 			Steps:            sh.Steps,
 			MaskSelectors:    masks,
 			MaxRetries:       maxRetries,
-			BaselineS3Key:    baselineKey,
+			BaselineS3Key:    baseline.s3Key,
 			DiffThresholdPct: threshold,
 		})
 		if err != nil {
@@ -604,10 +607,10 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 		_, err = tx.Exec(ctx, `
 			INSERT INTO job_executions
 				(id, run_id, suite_id, shard_key, row_index, row_name, row_vars_json, viewport_name, viewport_width, viewport_height,
-				 status, baseline_s3_key, message_json, publish_count, last_published_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, 'queued', $11, $12::jsonb, 1, NULL)`,
+				 status, baseline_s3_key, baseline_version, message_json, publish_count, last_published_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, 'queued', $11, $12, $13::jsonb, 1, NULL)`,
 			jobID, runID, suiteID, sh.ShardKey, sh.RowIndex, sh.RowName, string(varsB),
-			sh.Viewport.Name, sh.Viewport.Width, sh.Viewport.Height, baselineKey, string(payload),
+			sh.Viewport.Name, sh.Viewport.Width, sh.Viewport.Height, baseline.s3Key, baseline.version, string(payload),
 		)
 		if err != nil {
 			return "", 0, err
@@ -629,7 +632,9 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 		published = append(published, item.jobID)
 	}
 	if len(published) > 0 {
-		if _, err := s.Pool.Exec(ctx, `UPDATE job_executions SET last_published_at = NOW() WHERE id = ANY($1::uuid[])`, published); err != nil {
+		// Locked in id order, like cancellation does, so the two cannot deadlock on a large run.
+		if _, err := s.Pool.Exec(ctx, `UPDATE job_executions SET last_published_at = NOW()
+			WHERE id IN (SELECT id FROM job_executions WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE)`, published); err != nil {
 			log.Printf("[specwatch-cp] run %s: marking %d jobs as published failed: %v", runID, len(published), err)
 		}
 	}
@@ -659,9 +664,8 @@ func (s *Server) handleTriggerRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req triggerRunReq
-	// An empty body means "run with defaults"; a malformed one is an error, not a silent default run.
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		s.writeError(w, r, err, "")
 		return
 	}
 
@@ -704,56 +708,77 @@ type runDTO struct {
 	FailedJobs       int        `json:"failedJobs"`
 	VisualDiffsCount int        `json:"visualDiffsCount"`
 	FlakyJobs        int        `json:"flakyJobs"`
+	ApprovedJobs     int        `json:"approvedJobs"`
+	RejectedJobs     int        `json:"rejectedJobs"`
+	ReviewState      string     `json:"reviewState"` // none | unreviewed | rejected | approved
 	StartedAt        *time.Time `json:"startedAt"`
 	FinishedAt       *time.Time `json:"finishedAt"`
 	CancelledAt      *time.Time `json:"cancelledAt,omitempty"`
 	CreatedAt        time.Time  `json:"createdAt"`
 }
 
+// runSelectSQL lists the columns scanRun reads. The latest review of a job is the one in force, and approving a
+// job makes it passed, so a visual_diff job that has any review at all is a rejected one.
+const runSelectSQL = `
+	SELECT r.id, r.suite_id, s.name, r.parent_run_id::text, r.trigger_source, r.git_sha, r.git_branch,
+	       r.status, r.total_jobs, r.passed_jobs, r.failed_jobs, r.visual_diffs_count, r.flaky_jobs,
+	       r.started_at, r.finished_at, r.cancelled_at, r.created_at,
+	       (SELECT COUNT(DISTINCT j.id)::int FROM job_executions j JOIN job_reviews rv ON rv.job_id = j.id
+	        WHERE j.run_id = r.id AND j.status = 'visual_diff'),
+	       (SELECT COUNT(DISTINCT j.id)::int FROM job_executions j JOIN job_reviews rv ON rv.job_id = j.id
+	        WHERE j.run_id = r.id AND rv.decision = 'approved')
+	FROM runs r JOIN suites s ON s.id = r.suite_id`
+
+func scanRun(row pgx.CollectableRow) (runDTO, error) {
+	var run runDTO
+	err := row.Scan(
+		&run.ID, &run.SuiteID, &run.SuiteName, &run.ParentRunID, &run.TriggerSource, &run.GitSHA, &run.GitBranch,
+		&run.Status, &run.TotalJobs, &run.PassedJobs, &run.FailedJobs, &run.VisualDiffsCount, &run.FlakyJobs,
+		&run.StartedAt, &run.FinishedAt, &run.CancelledAt, &run.CreatedAt,
+		&run.RejectedJobs, &run.ApprovedJobs,
+	)
+	switch {
+	case run.RejectedJobs > 0:
+		run.ReviewState = "rejected"
+	case run.VisualDiffsCount > 0:
+		run.ReviewState = "unreviewed"
+	case run.ApprovedJobs > 0:
+		run.ReviewState = "approved"
+	default:
+		run.ReviewState = "none"
+	}
+	return run, err
+}
+
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	suiteID := r.URL.Query().Get("suiteId")
-	var rows pgx.Rows
-	var err error
+	where, args := "", []any{}
 	if suiteID != "" {
-		if _, perr := uuid.Parse(suiteID); perr != nil {
+		if _, err := uuid.Parse(suiteID); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid suiteId"})
 			return
 		}
-		rows, err = s.Pool.Query(r.Context(), `
-			SELECT r.id, r.suite_id, s.name, r.parent_run_id::text, r.trigger_source, r.git_sha, r.git_branch,
-			       r.status, r.total_jobs, r.passed_jobs, r.failed_jobs, r.visual_diffs_count, r.flaky_jobs,
-			       r.started_at, r.finished_at, r.cancelled_at, r.created_at
-			FROM runs r JOIN suites s ON s.id = r.suite_id
-			WHERE r.suite_id = $1
-			ORDER BY r.created_at DESC LIMIT 30`, suiteID)
-	} else {
-		rows, err = s.Pool.Query(r.Context(), `
-			SELECT r.id, r.suite_id, s.name, r.parent_run_id::text, r.trigger_source, r.git_sha, r.git_branch,
-			       r.status, r.total_jobs, r.passed_jobs, r.failed_jobs, r.visual_diffs_count, r.flaky_jobs,
-			       r.started_at, r.finished_at, r.cancelled_at, r.created_at
-			FROM runs r JOIN suites s ON s.id = r.suite_id
-			ORDER BY r.created_at DESC LIMIT 30`)
+		where, args = " WHERE r.suite_id = $1", []any{suiteID}
 	}
+	rows, err := s.Pool.Query(r.Context(), runSelectSQL+where+` ORDER BY r.created_at DESC LIMIT 30`, args...)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	defer rows.Close()
-
-	runs := make([]runDTO, 0)
-	for rows.Next() {
-		var item runDTO
-		if err := rows.Scan(
-			&item.ID, &item.SuiteID, &item.SuiteName, &item.ParentRunID, &item.TriggerSource, &item.GitSHA, &item.GitBranch,
-			&item.Status, &item.TotalJobs, &item.PassedJobs, &item.FailedJobs, &item.VisualDiffsCount, &item.FlakyJobs,
-			&item.StartedAt, &item.FinishedAt, &item.CancelledAt, &item.CreatedAt,
-		); err != nil {
-			s.internalError(w, r, err)
-			return
-		}
-		runs = append(runs, item)
+	runs, err := pgx.CollectRows(rows, scanRun)
+	if err != nil {
+		s.internalError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+// reviewDTO is the decision in force on a visual diff.
+type reviewDTO struct {
+	Decision  string    `json:"decision"` // approved | rejected
+	Reviewer  string    `json:"reviewer"`
+	Note      string    `json:"note"`
+	CreatedAt time.Time `json:"createdAt"`
 }
 
 type jobDTO struct {
@@ -777,8 +802,10 @@ type jobDTO struct {
 	Metrics        json.RawMessage `json:"metrics"`
 	MaskedBoxes    json.RawMessage `json:"maskedBoxes"`
 	BaselineS3Key  string          `json:"baselineS3Key"`
-	ActualS3Key    string          `json:"actualS3Key"`
-	DiffS3Key      string          `json:"diffS3Key"`
+	// The baseline version the job was compared with; null when the shard had none.
+	BaselineVersion *int   `json:"baselineVersion"`
+	ActualS3Key     string `json:"actualS3Key"`
+	DiffS3Key       string `json:"diffS3Key"`
 	// Short-lived signed URLs for the three images (empty when the image does not exist).
 	BaselineURL  string     `json:"baselineUrl"`
 	ActualURL    string     `json:"actualUrl"`
@@ -792,36 +819,35 @@ type jobDTO struct {
 	WorkerID     string     `json:"workerId"`
 	StartedAt    *time.Time `json:"startedAt"`
 	FinishedAt   *time.Time `json:"finishedAt"`
+	Review       *reviewDTO `json:"review"`
 }
 
 func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []jobDTO, error) {
-	var run runDTO
-	err := s.Pool.QueryRow(ctx, `
-		SELECT r.id, r.suite_id, s.name, r.parent_run_id::text, r.trigger_source, r.git_sha, r.git_branch,
-		       r.status, r.total_jobs, r.passed_jobs, r.failed_jobs, r.visual_diffs_count, r.flaky_jobs,
-		       r.started_at, r.finished_at, r.cancelled_at, r.created_at
-		FROM runs r JOIN suites s ON s.id = r.suite_id
-		WHERE r.id = $1`, runID,
-	).Scan(
-		&run.ID, &run.SuiteID, &run.SuiteName, &run.ParentRunID, &run.TriggerSource, &run.GitSHA, &run.GitBranch,
-		&run.Status, &run.TotalJobs, &run.PassedJobs, &run.FailedJobs, &run.VisualDiffsCount, &run.FlakyJobs,
-		&run.StartedAt, &run.FinishedAt, &run.CancelledAt, &run.CreatedAt,
-	)
+	rRows, err := s.Pool.Query(ctx, runSelectSQL+` WHERE r.id = $1`, runID)
+	if err != nil {
+		return nil, nil, err
+	}
+	run, err := pgx.CollectExactlyOneRow(rRows, scanRun)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	jRows, err := s.Pool.Query(ctx, `
-		SELECT id, run_id, suite_id, shard_key, row_index, row_name, row_vars_json,
-		       viewport_name, viewport_width, viewport_height, status, duration_ms,
-		       attempt_count, is_flaky, assertions_json, console_errors_json, network_errors_json,
-		       metrics_json, masked_boxes_json,
-		       baseline_s3_key, actual_s3_key, diff_s3_key,
-		       diff_pixels, total_pixels, diff_ratio_pct, error_message, worker_id,
-		       started_at, finished_at, image_width, image_height
-		FROM job_executions
-		WHERE run_id = $1
-		ORDER BY row_index ASC, viewport_name ASC`, runID)
+		SELECT j.id, j.run_id, j.suite_id, j.shard_key, j.row_index, j.row_name, j.row_vars_json,
+		       j.viewport_name, j.viewport_width, j.viewport_height, j.status, j.duration_ms,
+		       j.attempt_count, j.is_flaky, j.assertions_json, j.console_errors_json, j.network_errors_json,
+		       j.metrics_json, j.masked_boxes_json,
+		       j.baseline_s3_key, j.baseline_version, j.actual_s3_key, j.diff_s3_key,
+		       j.diff_pixels, j.total_pixels, j.diff_ratio_pct, j.error_message, j.worker_id,
+		       j.started_at, j.finished_at, j.image_width, j.image_height,
+		       rv.decision, rv.reviewer_email, rv.note, rv.created_at
+		FROM job_executions j
+		LEFT JOIN LATERAL (
+			SELECT decision, reviewer_email, note, created_at FROM job_reviews
+			WHERE job_id = j.id ORDER BY id DESC LIMIT 1
+		) rv ON TRUE
+		WHERE j.run_id = $1
+		ORDER BY j.row_index ASC, j.viewport_name ASC`, runID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -831,21 +857,30 @@ func (s *Server) fetchRunAndJobs(ctx context.Context, runID string) (*runDTO, []
 	now := time.Now()
 	for jRows.Next() {
 		var j jobDTO
+		var decision, reviewer, note *string
+		var reviewedAt *time.Time
 		if err := jRows.Scan(
 			&j.ID, &j.RunID, &j.SuiteID, &j.ShardKey, &j.RowIndex, &j.RowName, &j.RowVars,
 			&j.ViewportName, &j.ViewportWidth, &j.ViewportHeight, &j.Status, &j.DurationMs,
 			&j.AttemptCount, &j.IsFlaky, &j.Assertions, &j.ConsoleErrors, &j.NetworkErrors,
 			&j.Metrics, &j.MaskedBoxes,
-			&j.BaselineS3Key, &j.ActualS3Key, &j.DiffS3Key,
+			&j.BaselineS3Key, &j.BaselineVersion, &j.ActualS3Key, &j.DiffS3Key,
 			&j.DiffPixels, &j.TotalPixels, &j.DiffRatioPct, &j.ErrorMessage, &j.WorkerID,
 			&j.StartedAt, &j.FinishedAt, &j.ImageWidth, &j.ImageHeight,
+			&decision, &reviewer, &note, &reviewedAt,
 		); err != nil {
 			return nil, nil, err
+		}
+		if decision != nil {
+			j.Review = &reviewDTO{Decision: *decision, Reviewer: *reviewer, Note: *note, CreatedAt: *reviewedAt}
 		}
 		j.BaselineURL = s.signArtifactURL(j.BaselineS3Key, now)
 		j.ActualURL = s.signArtifactURL(j.ActualS3Key, now)
 		j.DiffURL = s.signArtifactURL(j.DiffS3Key, now)
 		jobs = append(jobs, j)
+	}
+	if err := jRows.Err(); err != nil {
+		return nil, nil, err
 	}
 	return &run, jobs, nil
 }
@@ -1007,9 +1042,13 @@ func (s *Server) handleRunJUnitXML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.writeJUnit(w, r, run, jobs)
+}
+
+func (s *Server) writeJUnit(w http.ResponseWriter, r *http.Request, run *runDTO, jobs []jobDTO) {
 	jJobs := make([]junit.JobResult, 0, len(jobs))
 	for _, j := range jobs {
-		jJobs = append(jJobs, junit.JobResult{
+		res := junit.JobResult{
 			ShardKey:     j.ShardKey,
 			RowName:      j.RowName,
 			ViewportName: j.ViewportName,
@@ -1019,7 +1058,11 @@ func (s *Server) handleRunJUnitXML(w http.ResponseWriter, r *http.Request) {
 			ErrorMessage: j.ErrorMessage,
 			IsFlaky:      j.IsFlaky,
 			AttemptCount: j.AttemptCount,
-		})
+		}
+		if j.Review != nil && j.Review.Decision == "rejected" {
+			res.RejectedBy, res.RejectionNote = j.Review.Reviewer, j.Review.Note
+		}
+		jJobs = append(jJobs, res)
 	}
 	xmlBytes, err := junit.BuildXML(junit.RunSummary{
 		RunID:      run.ID,

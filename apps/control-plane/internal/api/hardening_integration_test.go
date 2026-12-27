@@ -17,6 +17,7 @@ import (
 
 	"github.com/caodinhluong/specwatch/control-plane/internal/config"
 	"github.com/caodinhluong/specwatch/control-plane/internal/queue"
+	"github.com/minio/minio-go/v7"
 )
 
 // ---------------------------------------------------------------------------------------------------------
@@ -117,6 +118,19 @@ func (e *testEnv) jobField(t *testing.T, jobID, column string) string {
 		t.Fatalf("read %s of job %s: %v", column, jobID, err)
 	}
 	return v
+}
+
+// currentBaselineKey resolves the pointer of a shard to the object key of its image.
+func (e *testEnv) currentBaselineKey(t *testing.T, suiteID, shardKey string) string {
+	t.Helper()
+	var key string
+	if err := e.srv.Pool.QueryRow(context.Background(), `
+		SELECT v.s3_key FROM visual_baselines b JOIN baseline_versions v
+		  ON v.suite_id = b.suite_id AND v.shard_key = b.shard_key AND v.version_num = b.current_version
+		WHERE b.suite_id = $1 AND b.shard_key = $2`, suiteID, shardKey).Scan(&key); err != nil {
+		t.Fatalf("current baseline of %s: %v", shardKey, err)
+	}
+	return key
 }
 
 func (e *testEnv) streamMessages(t *testing.T) uint64 {
@@ -648,8 +662,8 @@ func TestIntegrationBaselineBootstrapOnlyFromPassedJobs(t *testing.T) {
 	if rows, versions := baselineCount(); rows != 0 || versions != 0 {
 		t.Fatalf("a failed job created a baseline (rows=%d versions=%d)", rows, versions)
 	}
-	if exists, _ := env.srv.Store.Exists(ctx, fmt.Sprintf("baselines/%s/%s.png", suiteID, job1.ShardKey)); exists {
-		t.Fatal("a canonical baseline object exists although no job has passed")
+	for obj := range env.srv.Store.Client.ListObjects(ctx, env.srv.Store.Bucket, minio.ListObjectsOptions{Prefix: "baselines/" + suiteID + "/", Recursive: true}) {
+		t.Fatalf("baseline object %s exists although no job has passed (err=%v)", obj.Key, obj.Err)
 	}
 	// And a reviewer cannot promote it by hand either.
 	if resp, raw := env.doJSON(t, http.MethodPost, "/v1/jobs/"+job1.ID+"/approve-baseline", env.revTok, "", nil); resp.StatusCode != http.StatusConflict {
@@ -671,8 +685,8 @@ func TestIntegrationBaselineBootstrapOnlyFromPassedJobs(t *testing.T) {
 		t.Fatalf("a /complete that failed must leave the job untouched, status=%q", got)
 	}
 
-	// Two first runs finish the same shard at the same moment. Exactly one v1 must result, and the canonical
-	// image, the v1 archive and the database row must all describe the same screenshot.
+	// Two first runs finish the same shard at the same moment. Exactly one v1 must result, and the
+	// stored image and the database row must describe the same screenshot.
 	run3 := env.mustTrigger(t, suiteID, map[string]any{})
 	job3 := env.getRun(t, run3).Jobs[0]
 	keyA := missing
@@ -706,18 +720,15 @@ func TestIntegrationBaselineBootstrapOnlyFromPassedJobs(t *testing.T) {
 	if boot[1] {
 		want = []byte("PNG_FROM_RUN_B")
 	}
-	canonical, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s.png", suiteID, job3.ShardKey))
-	if err != nil || !bytes.Equal(canonical, want) {
-		t.Fatalf("canonical baseline does not match the bootstrapping job: %q err=%v", canonical, err)
-	}
-	v1, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s/v1.png", suiteID, job3.ShardKey))
+	v1Key := env.currentBaselineKey(t, suiteID, job3.ShardKey)
+	v1, _, err := env.srv.Store.GetBytes(ctx, v1Key)
 	if err != nil || !bytes.Equal(v1, want) {
-		t.Fatalf("v1 archive does not match the canonical baseline: %q err=%v", v1, err)
+		t.Fatalf("baseline v1 does not match the bootstrapping job: %q err=%v", v1, err)
 	}
 
 	// The stored size is the screenshot's (full page), not the viewport's 1280x800.
 	var w, h int
-	_ = env.srv.Pool.QueryRow(ctx, "SELECT width, height FROM visual_baselines WHERE suite_id = $1", suiteID).Scan(&w, &h)
+	_ = env.srv.Pool.QueryRow(ctx, "SELECT width, height FROM baseline_versions WHERE suite_id = $1", suiteID).Scan(&w, &h)
 	if w != 1280 || h != 2400 {
 		t.Fatalf("baseline should record the image size 1280x2400, got %dx%d", w, h)
 	}
@@ -726,9 +737,8 @@ func TestIntegrationBaselineBootstrapOnlyFromPassedJobs(t *testing.T) {
 	run4 := env.mustTrigger(t, suiteID, map[string]any{})
 	job4 := env.getRun(t, run4).Jobs[0]
 	code, out := env.worker(t, "/v1/internal/jobs/"+job4.ID+"/start", map[string]any{"workerId": "w1"})
-	wantKey := fmt.Sprintf("baselines/%s/%s.png", suiteID, job4.ShardKey)
-	if code != 200 || out["baselineS3Key"] != wantKey {
-		t.Fatalf("/start should return the current baseline %q, got %d %v", wantKey, code, out)
+	if code != 200 || out["baselineS3Key"] != v1Key {
+		t.Fatalf("/start should return the current baseline %q, got %d %v", v1Key, code, out)
 	}
 }
 

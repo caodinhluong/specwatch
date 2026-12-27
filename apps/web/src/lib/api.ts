@@ -70,6 +70,9 @@ export interface RunItem {
   failedJobs: number;
   visualDiffsCount: number;
   flakyJobs: number;
+  approvedJobs?: number;
+  rejectedJobs?: number;
+  reviewState?: 'none' | 'unreviewed' | 'rejected' | 'approved';
   startedAt: string | null;
   finishedAt: string | null;
   cancelledAt?: string | null;
@@ -124,6 +127,8 @@ export interface JobExecution {
   metrics?: WebVitalsMetrics;
   maskedBoxes?: MaskBox[];
   baselineS3Key: string;
+  /** Baseline version the job was compared with; null when the shard had none. */
+  baselineVersion?: number | null;
   actualS3Key: string;
   diffS3Key: string;
   /** Short-lived signed URLs (relative to the API), "" when there is no image. See artifactUrl(). */
@@ -137,6 +142,16 @@ export interface JobExecution {
   diffRatioPct: number;
   errorMessage: string;
   workerId: string;
+  /** Latest reviewer decision on the visual diff, if any. */
+  review?: { decision: 'approved' | 'rejected'; reviewer: string; note: string; createdAt: string } | null;
+}
+
+export interface CiTokenItem {
+  id: string;
+  name: string;
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt: string | null;
 }
 
 export interface BaselineVersionItem {
@@ -455,9 +470,11 @@ export const api = {
       { method: 'POST' },
     ),
   approveAllDiffs: (runId: string) =>
-    req<{ approvedCount: number; runStatus: string }>(`/v1/runs/${runId}/approve-all-diffs`, {
-      method: 'POST',
-    }),
+    req<{
+      approvedCount: number;
+      runStatus: string;
+      skipped: Array<{ jobId: string; shardKey: string; reason: string }>;
+    }>(`/v1/runs/${runId}/approve-all-diffs`, { method: 'POST' }),
   async downloadJUnitXML(runId: string): Promise<void> {
     const tok = tokenStore.getAccess();
     const res = await fetch(`${API_BASE}/v1/runs/${runId}/junit.xml`, {
@@ -481,6 +498,11 @@ export const api = {
       `/v1/jobs/${jobId}/approve-baseline`,
       { method: 'POST', body: JSON.stringify({ note }) },
     ),
+  rejectDiff: (jobId: string, note: string) =>
+    req<{ rejected: boolean }>(`/v1/jobs/${jobId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
   listBaselines: (suiteId: string) =>
     req<{ baselines: BaselineItem[] }>(`/v1/suites/${suiteId}/baselines`),
   rollbackBaseline: (suiteId: string, shardKey: string, versionNum: number) =>
@@ -488,6 +510,16 @@ export const api = {
       `/v1/suites/${suiteId}/baselines/${encodeURIComponent(shardKey)}/rollback`,
       { method: 'POST', body: JSON.stringify({ versionNum }) },
     ),
+
+  // CI tokens (admin)
+  listCiTokens: (suiteId: string) => req<{ tokens: CiTokenItem[] }>(`/v1/suites/${suiteId}/ci-tokens`),
+  createCiToken: (suiteId: string, name: string) =>
+    req<{ token: string; ciToken: CiTokenItem }>(`/v1/suites/${suiteId}/ci-tokens`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  revokeCiToken: (suiteId: string, tokenId: string) =>
+    req<{ revoked: boolean }>(`/v1/suites/${suiteId}/ci-tokens/${tokenId}`, { method: 'DELETE' }),
 
   // Analytics, Workers, Webhooks & Audit
   getSuiteAnalytics: (suiteId: string) =>

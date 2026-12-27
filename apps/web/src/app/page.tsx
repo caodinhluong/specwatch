@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -49,6 +49,22 @@ import { FleetWebhooksView } from '@/components/FleetWebhooksView';
 
 type Tab = 'runs' | 'baselines' | 'analytics' | 'fleet';
 
+/** What reviewers decided about the visual diffs; nothing while there is nothing to decide. */
+function ReviewBadge({ state }: { state?: string }) {
+  const map: Record<string, { cls: string; label: string }> = {
+    unreviewed: { cls: 'border-amber-500/40 text-amber-300', label: 'Needs review' },
+    rejected: { cls: 'border-rose-500/50 text-rose-300', label: 'Rejected' },
+    approved: { cls: 'border-emerald-500/40 text-emerald-300', label: 'Approved' },
+  };
+  const item = map[state || ''];
+  if (!item) return null;
+  return (
+    <span className={`rounded-md border bg-slate-950/85 px-2 py-0.5 text-[11px] font-semibold ${item.cls}`}>
+      {item.label}
+    </span>
+  );
+}
+
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, { cls: string; label: string }> = {
     passed: { cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30', label: 'Passed' },
@@ -78,16 +94,20 @@ export default function SpecWatchDashboard() {
   const [suites, setSuites] = useState<SuiteItem[]>([]);
   const [runs, setRuns] = useState<RunItem[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
+  const selectedRunRef = useRef(selectedRunId);
+  selectedRunRef.current = selectedRunId;
   const [runDetail, setRunDetail] = useState<{ run: RunItem; jobs: JobExecution[] } | null>(null);
   const [shardFilter, setShardFilter] = useState<string>('all');
   const [inspectJob, setInspectJob] = useState<JobExecution | null>(null);
-  const [ciSuiteSlug, setCiSuiteSlug] = useState<string | null>(null);
+  const [ciSuite, setCiSuite] = useState<SuiteItem | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [editingSuite, setEditingSuite] = useState<SuiteItem | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [triggering, setTriggering] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Kept apart from `error`, which every background refresh clears.
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     const tok = tokenStore.getAccess();
@@ -129,6 +149,8 @@ export default function SpecWatchDashboard() {
     if (!user || !runId) return;
     try {
       const detail = await api.getRun(runId);
+      // The user may have moved to another run while this one was loading.
+      if (selectedRunRef.current !== runId) return;
       setRunDetail(detail);
       setInspectJob((prev) =>
         prev ? detail.jobs.find((j) => j.id === prev.id) || prev : null,
@@ -159,7 +181,7 @@ export default function SpecWatchDashboard() {
       void loadOverview();
       if (selectedRunId) void loadRunDetail(selectedRunId);
     };
-    for (const ev of ['run.created', 'run.updated', 'job.started', 'job.completed', 'baseline.updated']) {
+    for (const ev of ['run.created', 'run.updated', 'job.started', 'job.completed', 'job.reviewed', 'baseline.updated']) {
       es.addEventListener(ev, refreshLive);
     }
     es.onerror = () => setSseConnected(false);
@@ -213,42 +235,38 @@ export default function SpecWatchDashboard() {
     }
   };
 
-  const handleBulkApprove = async () => {
+  // Runs one action on the selected run, then reloads. A refusal from the server is shown, never swallowed.
+  const runAction = async (action: (runId: string) => Promise<string | void>) => {
     if (!runDetail || !canReview) return;
     setActionBusy(true);
+    setActionError(null);
+    let runId = runDetail.run.id;
     try {
-      await api.approveAllDiffs(runDetail.run.id);
-      await loadOverview();
-      await loadRunDetail(runDetail.run.id);
-    } finally {
-      setActionBusy(false);
+      const startedOn = runId;
+      runId = (await action(startedOn)) || startedOn;
+      if (selectedRunRef.current === startedOn) setSelectedRunId(runId);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'The action failed');
     }
+    await loadOverview();
+    await loadRunDetail(runId);
+    setActionBusy(false);
   };
 
-  const handleRetryFailed = async () => {
-    if (!runDetail || !canReview) return;
-    setActionBusy(true);
-    try {
-      const res = await api.retryFailedShards(runDetail.run.id);
-      setSelectedRunId(res.runId);
-      await loadOverview();
-      await loadRunDetail(res.runId);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleCancelRun = async () => {
-    if (!runDetail || !canReview) return;
-    setActionBusy(true);
-    try {
-      await api.cancelRun(runDetail.run.id);
-      await loadOverview();
-      await loadRunDetail(runDetail.run.id);
-    } finally {
-      setActionBusy(false);
-    }
-  };
+  const handleBulkApprove = () =>
+    runAction(async (runId) => {
+      const { approvedCount, skipped } = await api.approveAllDiffs(runId);
+      if (skipped.length > 0) {
+        throw new Error(
+          `${approvedCount} approved, ${skipped.length} skipped. ${skipped.map((s) => `${s.shardKey}: ${s.reason}`).join(' · ')}`,
+        );
+      }
+    });
+  const handleRetryFailed = () => runAction(async (runId) => (await api.retryFailedShards(runId)).runId);
+  const handleCancelRun = () =>
+    runAction(async (runId) => {
+      await api.cancelRun(runId);
+    });
 
   const filteredJobs = (runDetail?.jobs || []).filter((j) => {
     if (shardFilter === 'all') return true;
@@ -275,7 +293,7 @@ export default function SpecWatchDashboard() {
               <div className="flex items-center gap-2">
                 <span className="font-semibold tracking-tight text-white">SpecWatch</span>
                 <span className="rounded bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-                  v2.0
+                  v{health?.version ?? '2'}
                 </span>
                 {sseConnected && (
                   <span
@@ -356,6 +374,18 @@ export default function SpecWatchDashboard() {
         {error && (
           <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200">
             {error}
+          </div>
+        )}
+
+        {actionError && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-200"
+          >
+            {actionError}
+            <button type="button" onClick={() => setActionError(null)} className="shrink-0 font-semibold hover:text-white">
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -454,7 +484,7 @@ export default function SpecWatchDashboard() {
                           )}
                           <button
                             type="button"
-                            onClick={() => setCiSuiteSlug(suite.slug)}
+                            onClick={() => setCiSuite(suite)}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
                           >
                             <Code2 className="h-3.5 w-3.5" /> CI
@@ -495,7 +525,10 @@ export default function SpecWatchDashboard() {
                             <span className="text-xs font-semibold text-white truncate">
                               {run.suiteName}
                             </span>
-                            <StatusBadge status={run.status} />
+                            <span className="flex shrink-0 items-center gap-1">
+                              <ReviewBadge state={run.reviewState} />
+                              <StatusBadge status={run.status} />
+                            </span>
                           </div>
                           <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-slate-400">
                             <span>
@@ -532,7 +565,7 @@ export default function SpecWatchDashboard() {
 
                   {runDetail && (
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {canReview && runDetail.run.visualDiffsCount > 0 && (
+                      {canReview && runDetail.run.visualDiffsCount > (runDetail.run.rejectedJobs ?? 0) && (
                         <button
                           type="button"
                           disabled={actionBusy}
@@ -600,7 +633,8 @@ export default function SpecWatchDashboard() {
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-5">
                     {filteredJobs.map((job) => {
-                      const thumbSrc = artifactUrl(job.diffUrl || job.actualUrl);
+                      // The heatmap of a shard without differences is just a washed-out copy of the page.
+                      const thumbSrc = artifactUrl((job.diffPixels > 0 && job.diffUrl) || job.actualUrl);
                       return (
                         <div
                           key={job.id}
@@ -628,7 +662,10 @@ export default function SpecWatchDashboard() {
                                   <Sparkles className="h-2.5 w-2.5" /> Flaky
                                 </span>
                               )}
-                              <StatusBadge status={job.status} />
+                              <ReviewBadge state={job.review?.decision} />
+                              <span className="flex rounded-md bg-slate-950/85">
+                                <StatusBadge status={job.status} />
+                              </span>
                             </div>
                             {job.diffRatioPct > 0 && (
                               <div className="absolute bottom-2 left-2 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300">
@@ -691,7 +728,7 @@ export default function SpecWatchDashboard() {
         job={inspectJob}
         userRole={user.role}
         onClose={() => setInspectJob(null)}
-        onApproved={() => {
+        onReviewed={() => {
           void loadOverview();
           if (selectedRunId) void loadRunDetail(selectedRunId);
         }}
@@ -705,11 +742,7 @@ export default function SpecWatchDashboard() {
         onSaved={() => void loadOverview()}
       />
 
-      <CiSnippetModal
-        open={Boolean(ciSuiteSlug)}
-        suiteSlug={ciSuiteSlug || ''}
-        onClose={() => setCiSuiteSlug(null)}
-      />
+      {ciSuite && <CiSnippetModal suite={ciSuite} canManageTokens={canAdmin} onClose={() => setCiSuite(null)} />}
     </div>
   );
 }
