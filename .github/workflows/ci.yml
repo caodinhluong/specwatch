@@ -10,16 +10,18 @@ jobs:
     name: Go Control Plane (Unit + Multi-Service Integration + Stress + -race)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
-      - name: Check formatting and module files
+          cache-dependency-path: apps/control-plane/go.sum
+      - name: Module files are tidy
         working-directory: apps/control-plane
-        run: |
-          test -z "$(gofmt -l cmd internal/api internal/auth internal/config internal/db internal/demo internal/matrix internal/netguard internal/queue internal/storage internal/webhook)"
-          go mod tidy -diff
-          go vet -tags=integration ./...
+        run: go mod tidy -diff
+      - uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: apps/control-plane
       - name: Start Postgres, NATS JetStream, and MinIO
         run: make infra-up
       - name: Run Layer 1 Unit + Layer 3 Integration + Layer 4 Concurrency Stress (-race)
@@ -43,10 +45,12 @@ jobs:
     name: Playwright Worker (Unit + Real Chromium/MinIO Integration)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/worker/package-lock.json
       - name: Install dependencies & Chromium
         working-directory: apps/worker
         run: |
@@ -80,10 +84,12 @@ jobs:
       run:
         working-directory: apps/web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
       - run: npm ci
       - run: npm test
       - run: npm run typecheck
@@ -94,13 +100,16 @@ jobs:
     runs-on: ubuntu-latest
     needs: [control-plane-go, worker-ts, web-nextjs]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
-      - uses: actions/setup-node@v4
+          cache-dependency-path: apps/control-plane/go.sum
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: apps/*/package-lock.json
       - name: Build Control Plane, Worker, and Dashboard
         run: |
           (cd apps/control-plane && CGO_ENABLED=0 go build -o /tmp/specwatch-cp ./cmd/server)
@@ -142,7 +151,7 @@ jobs:
           /tmp/specwatch-cp > /tmp/cp.log 2>&1 &
           CP_PID=$!
 
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/health && break; sleep 0.5; done
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8080/readyz && break; sleep 0.5; done
 
           NATS_URL="nats://127.0.0.1:4222" \
           CONTROL_PLANE_URL="http://127.0.0.1:8080" \
@@ -172,7 +181,7 @@ jobs:
     name: Docker images build from lockfiles
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Playwright client, lockfile and worker image must be the same release
         run: |
           pkg=$(node -p "require('./apps/worker/package.json').dependencies.playwright")

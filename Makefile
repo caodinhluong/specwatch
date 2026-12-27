@@ -1,4 +1,4 @@
-.PHONY: env infra-up infra-down up down test-go test-go-int test-worker test-worker-int test-web test-e2e build-web
+.PHONY: env infra-up infra-down up down lint-go test-go test-go-int test-worker test-worker-int test-web test-e2e build-web
 
 # Creates .env from .env.example with freshly generated secrets. Never overwrites an existing .env.
 env: .env
@@ -23,6 +23,9 @@ up: .env
 
 down:
 	docker compose down -v
+
+lint-go:
+	docker run --rm -v $(PWD)/apps/control-plane:/src -w /src golangci/golangci-lint:v2.16.0 golangci-lint run ./...
 
 test-go:
 	docker run --rm -v $(PWD)/apps/control-plane:/src -w /src golang:1.23-alpine sh -c "go test -v -cover ./..."
