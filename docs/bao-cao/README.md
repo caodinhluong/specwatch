@@ -24,6 +24,10 @@ Trong "5 vấn đề lớn nhất" bên dưới, vấn đề 1, 2, 3 và 5 đã 
 
 Đã xong bốn hạng mục nền của Đợt 2: migration có phiên bản (R2-02), baseline bất biến (R2-01), vòng duyệt có từ chối (R2-03) và cổng CI (R2-06). Chi tiết, bằng chứng và phần còn lại: [06-ket-qua-nang-cap-dot-2.md](06-ket-qua-nang-cap-dot-2.md).
 
+## Cập nhật tài khoản và phiên (2026-12-27)
+
+Đã xong R2-08: phiên thu hồi được ngay, refresh token xoay vòng, quản lý người dùng cho owner, giới hạn tần suất đăng nhập. Chi tiết: [07-ket-qua-tai-khoan-va-phien.md](07-ket-qua-tai-khoan-va-phien.md).
+
 ## Dự án giải bài toán gì
 
 SpecWatch là hệ thống chạy kiểm thử hồi quy giao diện (visual regression) kết hợp kiểm thử chức năng E2E theo dữ liệu, dành cho nhóm QA/frontend. Người dùng khai báo một *suite* (danh sách bước Playwright dạng DSL + bảng dữ liệu + danh sách viewport); control plane viết bằng Go nhân chéo `dòng dữ liệu × viewport` thành các *shard*, đẩy vào NATS JetStream; worker Node.js mở Chromium, chạy các bước, chụp ảnh toàn trang, so với ảnh gốc (baseline) trên MinIO bằng `pixelmatch`, rồi báo kết quả về. Người duyệt xem ảnh lệch trên bảng điều khiển Next.js và duyệt ảnh mới thành baseline (có đánh số phiên bản và hoàn tác).
