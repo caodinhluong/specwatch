@@ -1,0 +1,14 @@
+version: "2"
+run:
+  build-tags: [integration]
+linters:
+  # In addition to the default set (errcheck, govet, ineffassign, staticcheck, unused).
+  enable: [errorlint, rowserrcheck]
+  settings:
+    rowserrcheck:
+      packages: [github.com/jackc/pgx/v5]
+  exclusions:
+    # Close, Fprintf to a response and the like: there is nothing useful to do with these errors.
+    presets: [std-error-handling]
+formatters:
+  enable: [gofmt]

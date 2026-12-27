@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
+
+// workerOnlineWindow is an SQL interval. Workers send a heartbeat every 10 seconds; three may get lost.
+const workerOnlineWindow = `INTERVAL '35 seconds'`
 
 func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -59,14 +63,13 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.Pool.Query(r.Context(), `
 		SELECT worker_id, hostname, chromium_version, concurrency, in_flight, completed_jobs, last_seen_at,
-		       (last_seen_at >= NOW() - INTERVAL '35 seconds') AS online
+		       (last_seen_at >= NOW() - `+workerOnlineWindow+`) AS online
 		FROM worker_heartbeats
 		ORDER BY last_seen_at DESC LIMIT 30`)
 	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	defer rows.Close()
 
 	type workerDTO struct {
 		WorkerID        string    `json:"workerId"`
@@ -78,12 +81,10 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		LastSeenAt      time.Time `json:"lastSeenAt"`
 		Online          bool      `json:"online"`
 	}
-	workers := make([]workerDTO, 0)
-	for rows.Next() {
-		var item workerDTO
-		if rows.Scan(&item.WorkerID, &item.Hostname, &item.ChromiumVersion, &item.Concurrency, &item.InFlight, &item.CompletedJobs, &item.LastSeenAt, &item.Online) == nil {
-			workers = append(workers, item)
-		}
+	workers, err := pgx.CollectRows(rows, pgx.RowToStructByPos[workerDTO])
+	if err != nil {
+		s.internalError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"workers": workers})
 }
@@ -99,7 +100,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	err := s.Pool.QueryRow(r.Context(), `
 		SELECT name, webhook_url, webhook_format, webhook_secret FROM suites WHERE id = $1`, suiteID,
 	).Scan(&name, &url, &format, &secret)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "suite not found"})
 		return
 	}
@@ -127,12 +128,15 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var deliveryID string
-	_ = s.Pool.QueryRow(r.Context(), `
+	if err := s.Pool.QueryRow(r.Context(), `
 		INSERT INTO webhook_deliveries (suite_id, event_type, target_url, format, status, http_status, latency_ms, error_message)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id`,
 		suiteID, payload.Event, url, format, status, res.HTTPStatus, res.LatencyMs, res.Error,
-	).Scan(&deliveryID)
+	).Scan(&deliveryID); err != nil {
+		s.internalError(w, r, err)
+		return
+	}
 
 	u := auth.UserFromContext(r.Context())
 	s.recordAudit(r.Context(), u.Email, "webhook.tested", "suite", suiteID, map[string]any{"status": status, "httpStatus": res.HTTPStatus})
@@ -162,7 +166,6 @@ func (s *Server) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Requ
 		s.internalError(w, r, err)
 		return
 	}
-	defer rows.Close()
 
 	type deliveryDTO struct {
 		ID           string    `json:"id"`
@@ -176,12 +179,10 @@ func (s *Server) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Requ
 		ErrorMessage string    `json:"errorMessage"`
 		CreatedAt    time.Time `json:"createdAt"`
 	}
-	list := make([]deliveryDTO, 0)
-	for rows.Next() {
-		var d deliveryDTO
-		if rows.Scan(&d.ID, &d.RunID, &d.EventType, &d.TargetURL, &d.Format, &d.Status, &d.HTTPStatus, &d.LatencyMs, &d.ErrorMessage, &d.CreatedAt) == nil {
-			list = append(list, d)
-		}
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[deliveryDTO])
+	if err != nil {
+		s.internalError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deliveries": list})
 }
@@ -194,7 +195,6 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
-	defer rows.Close()
 
 	type logDTO struct {
 		ID         string          `json:"id"`
@@ -205,12 +205,10 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		Metadata   json.RawMessage `json:"metadata"`
 		CreatedAt  time.Time       `json:"createdAt"`
 	}
-	logs := make([]logDTO, 0)
-	for rows.Next() {
-		var l logDTO
-		if rows.Scan(&l.ID, &l.ActorEmail, &l.Action, &l.TargetType, &l.TargetID, &l.Metadata, &l.CreatedAt) == nil {
-			logs = append(logs, l)
-		}
+	logs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[logDTO])
+	if err != nil {
+		s.internalError(w, r, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
 }
@@ -255,7 +253,7 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 
 	var suiteID string
 	err = s.Pool.QueryRow(r.Context(), `SELECT id FROM suites WHERE slug = $1`, payload.SuiteSlug).Scan(&suiteID)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "suiteSlug not found"})
 		return
 	}

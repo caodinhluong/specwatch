@@ -61,10 +61,11 @@ func ServeDemoTarget(w http.ResponseWriter, r *http.Request) {
 
 	planLabel := "Pro Growth"
 	basePrice := 49.00
-	if plan == "starter" {
+	switch plan {
+	case "starter":
 		planLabel = "Starter Team"
 		basePrice = 19.00
-	} else if plan == "enterprise" {
+	case "enterprise":
 		planLabel = "Enterprise Scale"
 		basePrice = 129.00
 	}

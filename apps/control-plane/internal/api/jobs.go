@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -28,6 +28,10 @@ import (
 // Terminal states never change through the worker endpoints: a replayed /start or /complete is answered with
 // 200 and no write, so redelivered JetStream messages are harmless. Only a reviewer's approval moves
 // visual_diff to passed (baselines.go).
+
+// queuedSinceSQL is when job j entered the queue. last_published_at is empty for a moment around each publish: the
+// first time the job is as old as its row, later (the reaper re-queued it) it has only just come back.
+const queuedSinceSQL = `COALESCE(j.last_published_at, CASE WHEN j.publish_count <= 1 THEN j.created_at END, NOW())`
 
 func isTerminalJobStatus(status string) bool {
 	switch status {
@@ -75,14 +79,15 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 
 	var runID, suiteID, shardKey, jobStatus, curWorker, runStatus string
 	var leaseLive bool
+	var waited float64
 	err = tx.QueryRow(r.Context(), `
 		SELECT j.run_id, j.suite_id, j.shard_key, j.status, j.worker_id,
 		       (j.lease_expires_at IS NOT NULL AND j.lease_expires_at > NOW()),
-		       r.status
+		       r.status, EXTRACT(EPOCH FROM NOW() - `+queuedSinceSQL+`)::float8
 		FROM job_executions j JOIN runs r ON r.id = j.run_id
 		WHERE j.id = $1
 		FOR UPDATE OF j`, jobID,
-	).Scan(&runID, &suiteID, &shardKey, &jobStatus, &curWorker, &leaseLive, &runStatus)
+	).Scan(&runID, &suiteID, &shardKey, &jobStatus, &curWorker, &leaseLive, &runStatus, &waited)
 	if err != nil {
 		s.writeError(w, r, err, "job not found")
 		return
@@ -139,6 +144,9 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if jobStatus == "queued" {
+		jobQueueWait.Observe(max(waited, 0))
+	}
 	s.Broker.PublishEvent(queue.LiveEvent{
 		Type:    "job.started",
 		RunID:   runID,
@@ -184,7 +192,8 @@ func (s *Server) handleJobHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 // handleJobRelease is called by a worker that is giving a job back without a result (it is shutting down, or
 // hit an infrastructure error and has NAKed the message). The job returns to queued so that whichever worker
-// receives the redelivery can start it immediately instead of waiting for the lease to run out.
+// receives the redelivery can start it immediately instead of waiting for the lease to run out. Its message is
+// about to enter the queue again, hence the new last_published_at.
 func (s *Server) handleJobRelease(w http.ResponseWriter, r *http.Request) {
 	jobID := chi.URLParam(r, "id")
 	if _, err := uuid.Parse(jobID); err != nil {
@@ -198,7 +207,7 @@ func (s *Server) handleJobRelease(w http.ResponseWriter, r *http.Request) {
 
 	tag, err := s.Pool.Exec(r.Context(), `
 		UPDATE job_executions
-		SET status = 'queued', lease_expires_at = NULL, started_at = NULL
+		SET status = 'queued', lease_expires_at = NULL, started_at = NULL, last_published_at = NOW()
 		WHERE id = $1 AND status = 'running' AND worker_id = $2`,
 		jobID, body.WorkerID)
 	if err != nil {
@@ -413,7 +422,11 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback(r.Context()) }()
 
 	var owner string
-	if err := tx.QueryRow(r.Context(), `SELECT status, worker_id FROM job_executions WHERE id = $1 FOR UPDATE`, jobID).Scan(&curStatus, &owner); err != nil {
+	var occupied float64
+	if err := tx.QueryRow(r.Context(), `
+		SELECT status, worker_id, EXTRACT(EPOCH FROM NOW() - COALESCE(started_at, NOW()))::float8
+		FROM job_executions WHERE id = $1 FOR UPDATE`, jobID,
+	).Scan(&curStatus, &owner, &occupied); err != nil {
 		s.writeError(w, r, err, "job not found")
 		return
 	}
@@ -484,6 +497,8 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	jobsFinished.Add(1, req.Status)
+	jobDuration.Observe(occupied, req.Status)
 	s.announceRollup(suiteID, runID, jobID, req.Status, map[string]any{"diffRatioPct": req.DiffRatioPct, "isFlaky": req.IsFlaky}, rollup)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
@@ -500,7 +515,11 @@ func (s *Server) dispatchRunWebhook(ctx context.Context, suiteID, runID string, 
 		FROM suites s JOIN runs r ON r.suite_id = s.id
 		WHERE s.id = $1 AND r.id = $2`, suiteID, runID,
 	).Scan(&suiteName, &url, &format, &secret, &branch, &sha)
-	if err != nil || url == "" {
+	if err != nil {
+		slog.ErrorContext(ctx, "reading the webhook of a failed run failed", "runId", runID, "error", err)
+		return
+	}
+	if url == "" {
 		return
 	}
 
@@ -529,15 +548,26 @@ func (s *Server) dispatchRunWebhook(ctx context.Context, suiteID, runID string, 
 		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9)`,
 		suiteID, runID, payload.Event, url, format, status, res.HTTPStatus, res.LatencyMs, res.Error,
 	); err != nil {
-		log.Printf("[specwatch-cp] recording webhook delivery for run %s failed: %v", runID, err)
+		slog.ErrorContext(ctx, "recording a webhook delivery failed", "runId", runID, "error", err)
 	}
 }
 
 // deliverWebhook re-checks the destination at send time (a stored URL may predate the guard, or its DNS may
 // have changed since it was saved).
 func (s *Server) deliverWebhook(ctx context.Context, url string, format webhook.Format, secret string, payload webhook.RunNotification) webhook.DeliveryResult {
+	var res webhook.DeliveryResult
 	if err := s.guard().ValidateURL(ctx, url); err != nil {
-		return webhook.DeliveryResult{Error: "blocked: " + err.Error()}
+		res.Error = "blocked: " + err.Error()
+	} else {
+		res = webhook.Deliver(ctx, s.webhookClient(), url, format, secret, payload)
+		webhookDuration.Observe(float64(res.LatencyMs) / 1000)
 	}
-	return webhook.Deliver(ctx, s.webhookClient(), url, format, secret, payload)
+	if res.Error == "" {
+		webhookDeliveries.Add(1, "delivered")
+		return res
+	}
+	webhookDeliveries.Add(1, "failed")
+	// The error text is kept with the delivery. It can contain the URL, which for Slack and Discord is a secret.
+	slog.WarnContext(ctx, "webhook delivery failed", "suiteId", payload.SuiteID, "runId", payload.RunID, "event", payload.Event, "httpStatus", res.HTTPStatus)
+	return res
 }

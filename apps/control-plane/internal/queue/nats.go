@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/caodinhluong/specwatch/control-plane/internal/matrix"
@@ -68,15 +68,15 @@ func Connect(ctx context.Context, natsURL string) (*Broker, error) {
 		nats.ReconnectWait(2*time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil { // nil means we closed the connection ourselves
-				log.Printf("[specwatch-cp] NATS disconnected: %v", err)
+				slog.Error("NATS disconnected", "error", err)
 			}
 		}),
 		nats.ReconnectHandler(func(_ *nats.Conn) {
-			log.Printf("[specwatch-cp] NATS reconnected; re-asserting stream and consumer")
+			slog.Info("NATS reconnected; re-asserting stream and consumer")
 			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := b.EnsureTopology(rctx); err != nil {
-				log.Printf("[specwatch-cp] NATS topology re-assert failed: %v", err)
+				slog.Error("NATS topology re-assert failed", "error", err)
 			}
 		}),
 	)
@@ -143,14 +143,20 @@ func (b *Broker) PublishJob(ctx context.Context, msg JobMessage, msgID string) e
 	return b.PublishRaw(ctx, payload, msgID)
 }
 
+// ConsumerInfo describes the shared worker consumer: what waits, what is being worked on, what came back. It
+// fails when the stream or the consumer is missing.
+func (b *Broker) ConsumerInfo(ctx context.Context) (*jetstream.ConsumerInfo, error) {
+	cons, err := b.JS.Consumer(ctx, StreamName, ConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	return cons.Info(ctx)
+}
+
 // ConsumerIdle reports whether the worker consumer has nothing left to deliver and nothing awaiting an ack.
 // When that is true, any job still marked queued has lost its message.
 func (b *Broker) ConsumerIdle(ctx context.Context) (bool, error) {
-	cons, err := b.JS.Consumer(ctx, StreamName, ConsumerName)
-	if err != nil {
-		return false, err
-	}
-	info, err := cons.Info(ctx)
+	info, err := b.ConsumerInfo(ctx)
 	if err != nil {
 		return false, err
 	}

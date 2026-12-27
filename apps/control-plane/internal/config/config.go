@@ -23,6 +23,7 @@ type Config struct {
 	RefreshExpiresInSec int
 	WorkerToken         string
 	SchedulerTickSec    int
+	MetricsAddr         string // where /metrics is served; empty turns it off
 	AutoSeed            bool
 
 	// AllowSignup opens POST /v1/auth/register. New accounts always start as read-only viewers.
@@ -94,6 +95,7 @@ func Load() (Config, error) {
 		RefreshExpiresInSec: getEnvInt("REFRESH_EXPIRES_IN_SEC", 604800),
 		WorkerToken:         os.Getenv("WORKER_TOKEN"),
 		SchedulerTickSec:    getEnvInt("SCHEDULER_TICK_SEC", 30),
+		MetricsAddr:         os.Getenv("METRICS_ADDR"),
 		AutoSeed:            getEnv("AUTO_SEED", "false") == "true",
 
 		AllowSignup:            getEnv("ALLOW_SIGNUP", "false") == "true",

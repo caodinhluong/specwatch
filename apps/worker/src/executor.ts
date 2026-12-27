@@ -1,6 +1,7 @@
 import type { Browser, Locator } from 'playwright';
 import { PNG } from 'pngjs';
 import { assertNavigableUrl, EGRESS_BLOCK_HEADER } from './egress.js';
+import { log } from './log.js';
 import { isObjectNotFound, type ArtifactStorage } from './s3.js';
 import { comparePngBuffers, MASK_COLOR_HEX, type MaskBox } from './visual.js';
 
@@ -592,9 +593,14 @@ export async function executePlaywrightShard(
       };
     }
     if (attempt < maxAttempts) {
-      console.log(
-        `[specwatch-worker] Shard ${job.shardKey} attempt ${attempt}/${maxAttempts} ended with ${lastReport.status}; retrying...`,
-      );
+      log('INFO', 'attempt did not pass, retrying', {
+        jobId: job.jobId,
+        runId: job.runId,
+        shard: job.shardKey,
+        attempt,
+        maxAttempts,
+        status: lastReport.status,
+      });
     }
   }
 

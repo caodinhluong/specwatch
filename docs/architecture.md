@@ -164,3 +164,19 @@
 - Sign-in attempts are counted per address (IPv6: per /64) and per account, in memory.
 
 **Consequence:** every API request costs one more indexed query. With several control-plane replicas each one counts attempts for itself. Anyone who can try 30 passwords a minute from three addresses can keep an account from signing in while they do so; sessions that are already open are not affected. If the answer to a refresh is lost and the browser retries after more than 30 seconds, the user has to sign in again and the audit trail shows `session.token_reused` although nothing was stolen.
+
+---
+
+## ADR-14: Structured Logs, Metrics on a Private Port, and Two Probes
+
+**Context:** Operators had printf lines without a request id, no numbers, and one health endpoint that mixed "the process is alive" with "its dependencies work". A stuck queue or a dead worker was only visible to somebody looking at the dashboard.
+
+**Decision:**
+- Both services log JSON lines with the same field names (`log/slog` in Go, a ten-line function in the worker). The control plane adds the request id through the context, so code that logs does not have to know about it. A caller who disconnects is logged as status 499 and is not an error.
+- Metrics are written in the Prometheus text format by about 130 lines of our own code. The control plane needs counters, histograms and gauges read at scrape time; the client library would bring a dozen modules for that. Labels come from fixed sets (route patterns, known methods, statuses), so a caller cannot create time series.
+- The state of jobs, queue and workers is read from Postgres and NATS during the scrape instead of being counted in memory. It stays correct across restarts and replicas.
+- `/metrics` has a listener of its own (`METRICS_ADDR`, off by default) rather than a login. A forgotten rule in a reverse proxy cannot publish it.
+- `/healthz` looks at nothing but the process: restarting the control plane does not repair a database. `/readyz` asks Postgres, NATS and the bucket, and its public answer does not say which one failed.
+- Event streams and waiting CI requests end when the process receives SIGTERM. Before that, one open dashboard delayed every shutdown until the timeout.
+
+**Consequence:** when storage is down, `/readyz` takes every replica out of a load balancer, although parts of the dashboard would still work. A control plane that cannot store or show screenshots is treated as not usable. Workers have no metrics endpoint; what they do is visible through heartbeats and job results on the control plane.
