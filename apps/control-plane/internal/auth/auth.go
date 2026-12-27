@@ -74,14 +74,23 @@ func VerifyPassword(password, stored string) bool {
 	return subtle.ConstantTimeCompare(dk, expected) == 1
 }
 
+// Claims identify a session, not a user: who that is and what they may do is read from the database on every
+// request, so a token never carries an outdated role.
 type Claims struct {
-	Sub   string `json:"sub"`
-	Email string `json:"email"`
-	Name  string `json:"name"`
-	Role  Role   `json:"role"`
-	Type  string `json:"type"` // access | refresh
-	Iat   int64  `json:"iat"`
-	Exp   int64  `json:"exp"`
+	Session    string `json:"sid"`
+	Generation int    `json:"gen,omitempty"` // refresh tokens only: how often the session had been refreshed
+	Type       string `json:"type"`          // access | refresh
+	Iat        int64  `json:"iat"`
+	Exp        int64  `json:"exp"`
+}
+
+// User is the signed-in account a request acts for.
+type User struct {
+	ID        string `json:"id"`
+	Email     string `json:"email"`
+	Name      string `json:"name"`
+	Role      Role   `json:"role"`
+	SessionID string `json:"-"`
 }
 
 func SignToken(claims Claims, secret string, ttlSec int, now time.Time) (string, error) {
@@ -132,6 +141,9 @@ func VerifyToken(token, secret, expectedType string, now time.Time) (*Claims, er
 	if now.Unix() >= c.Exp {
 		return nil, fmt.Errorf("token expired")
 	}
+	if c.Session == "" {
+		return nil, fmt.Errorf("token of an earlier release, without a session")
+	}
 	return &c, nil
 }
 
@@ -139,26 +151,23 @@ type ctxKey string
 
 const userCtxKey ctxKey = "specwatch_auth_user"
 
-func WithUser(ctx context.Context, c *Claims) context.Context {
-	return context.WithValue(ctx, userCtxKey, c)
+func WithUser(ctx context.Context, u *User) context.Context {
+	return context.WithValue(ctx, userCtxKey, u)
 }
 
-func UserFromContext(ctx context.Context) *Claims {
-	if v, ok := ctx.Value(userCtxKey).(*Claims); ok {
+func UserFromContext(ctx context.Context) *User {
+	if v, ok := ctx.Value(userCtxKey).(*User); ok {
 		return v
 	}
 	return nil
 }
 
-func extractBearer(r *http.Request, allowQuery bool) string {
+// BearerToken reads the Authorization header. A token in the URL is never accepted: it would end up in access
+// logs and in the browser history.
+func BearerToken(r *http.Request) string {
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		return strings.TrimSpace(authz[7:])
-	}
-	if allowQuery {
-		if q := strings.TrimSpace(r.URL.Query().Get("token")); q != "" {
-			return q
-		}
 	}
 	return ""
 }
@@ -167,35 +176,6 @@ func writeAuthError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
-}
-
-// RequireAuth accepts the access token from the Authorization header only.
-func RequireAuth(jwtSecret string) func(http.Handler) http.Handler {
-	return requireAuth(jwtSecret, false)
-}
-
-// RequireAuthAllowQueryToken additionally accepts ?token=. It exists for the SSE endpoint alone, because
-// EventSource cannot set headers; on every other route a token in the URL would leak into access logs.
-func RequireAuthAllowQueryToken(jwtSecret string) func(http.Handler) http.Handler {
-	return requireAuth(jwtSecret, true)
-}
-
-func requireAuth(jwtSecret string, allowQuery bool) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tok := extractBearer(r, allowQuery)
-			if tok == "" {
-				writeAuthError(w, http.StatusUnauthorized, "missing authorization token")
-				return
-			}
-			claims, err := VerifyToken(tok, jwtSecret, "access", time.Now())
-			if err != nil {
-				writeAuthError(w, http.StatusUnauthorized, "invalid or expired token")
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(WithUser(r.Context(), claims)))
-		})
-	}
 }
 
 func RequireRole(minRole Role) func(http.Handler) http.Handler {

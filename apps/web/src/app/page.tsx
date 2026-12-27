@@ -25,13 +25,17 @@ import {
   ScanEye,
   Sparkles,
   Square,
+  Users,
   XCircle,
 } from 'lucide-react';
 import {
   API_BASE,
+  SIGNED_OUT_EVENT,
   api,
   artifactUrl,
   canRole,
+  isSessionChange,
+  openEventStream,
   tokenStore,
   type AuthUser,
   type SystemStatus,
@@ -46,8 +50,10 @@ import { CiSnippetModal } from '@/components/CiSnippetModal';
 import { BaselinesView } from '@/components/BaselinesView';
 import { AnalyticsView } from '@/components/AnalyticsView';
 import { FleetWebhooksView } from '@/components/FleetWebhooksView';
+import { PasswordModal } from '@/components/PasswordModal';
+import { TeamView } from '@/components/TeamView';
 
-type Tab = 'runs' | 'baselines' | 'analytics' | 'fleet';
+type Tab = 'runs' | 'baselines' | 'analytics' | 'fleet' | 'team';
 
 /** What reviewers decided about the visual diffs; nothing while there is nothing to decide. */
 function ReviewBadge({ state }: { state?: string }) {
@@ -88,7 +94,12 @@ function StatusBadge({ status }: { status: string }) {
 
 export default function SpecWatchDashboard() {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const userRef = useRef(user);
+  userRef.current = user;
   const [authChecked, setAuthChecked] = useState(false);
+  // From a one-time link ("#setup=<token>"). Such a link wins over whoever is signed in on this browser.
+  const [setupToken, setSetupToken] = useState('');
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const [tab, setTab] = useState<Tab>('runs');
   const [health, setHealth] = useState<SystemStatus | null>(null);
   const [suites, setSuites] = useState<SuiteItem[]>([]);
@@ -118,11 +129,15 @@ export default function SpecWatchDashboard() {
     api
       .me()
       .then((res) => setUser(res.user))
-      .catch(() => {
-        tokenStore.clear();
-        setUser(null);
-      })
+      .catch(() => setUser(null))
       .finally(() => setAuthChecked(true));
+  }, []);
+
+  useEffect(() => {
+    const readHash = () => setSetupToken(new URLSearchParams(window.location.hash.slice(1)).get('setup') || '');
+    readHash();
+    window.addEventListener('hashchange', readHash);
+    return () => window.removeEventListener('hashchange', readHash);
   }, []);
 
   const loadOverview = useCallback(async () => {
@@ -170,34 +185,58 @@ export default function SpecWatchDashboard() {
 
   // Real-time SSE stream backed by NATS Core
   useEffect(() => {
-    if (!user || typeof EventSource === 'undefined') {
-      setSseConnected(false);
-      return;
-    }
-    const es = new EventSource(api.getStreamUrl());
-    es.addEventListener('connected', () => setSseConnected(true));
-
-    const refreshLive = () => {
+    if (!user) return;
+    const close = openEventStream(() => {
       void loadOverview();
-      if (selectedRunId) void loadRunDetail(selectedRunId);
-    };
-    for (const ev of ['run.created', 'run.updated', 'job.started', 'job.completed', 'job.reviewed', 'baseline.updated']) {
-      es.addEventListener(ev, refreshLive);
-    }
-    es.onerror = () => setSseConnected(false);
+      if (selectedRunRef.current) void loadRunDetail(selectedRunRef.current);
+    }, setSseConnected);
     return () => {
-      es.close();
+      close();
       setSseConnected(false);
     };
-  }, [user, selectedRunId, loadOverview, loadRunDetail]);
+  }, [user, loadOverview, loadRunDetail]);
 
-  const handleLogout = () => {
-    tokenStore.clear();
+  const resetSession = useCallback(() => {
     setUser(null);
+    setTab('runs');
     setSuites([]);
     setRuns([]);
     setRunDetail(null);
     setSelectedRunId('');
+    setInspectJob(null);
+    setCiSuite(null);
+    setBuilderOpen(false);
+    setPasswordOpen(false);
+    setActionError(null);
+  }, []);
+
+  // Tabs share one session. When another tab signs in as somebody else, this one must not go on showing the
+  // previous user while its requests already run as the new one.
+  const syncUser = useCallback(async () => {
+    const next = tokenStore.getAccess() ? await api.me().then((r) => r.user, () => undefined) : null;
+    if (next === undefined) return;
+    if (next?.id !== userRef.current?.id) resetSession();
+    setUser(next);
+  }, [resetSession]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (isSessionChange(e)) void syncUser();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [syncUser]);
+
+  useEffect(() => {
+    window.addEventListener(SIGNED_OUT_EVENT, resetSession);
+    return () => window.removeEventListener(SIGNED_OUT_EVENT, resetSession);
+  }, [resetSession]);
+
+  const handleLogout = async () => {
+    // Signing out here must work even when the server cannot be reached.
+    await api.logout().catch(() => {});
+    tokenStore.clear();
+    resetSession();
   };
 
   if (!authChecked) {
@@ -208,8 +247,20 @@ export default function SpecWatchDashboard() {
     );
   }
 
-  if (!user) {
-    return <AuthGate onAuthenticated={(u) => setUser(u)} />;
+  if (!user || setupToken) {
+    return (
+      <AuthGate
+        setupToken={setupToken}
+        onAuthenticated={(u) => {
+          if (setupToken) {
+            window.history.replaceState(null, '', window.location.pathname);
+            setSetupToken('');
+          }
+          resetSession();
+          setUser(u);
+        }}
+      />
+    );
   }
 
   const canReview = canRole(user.role, 'reviewer');
@@ -279,6 +330,7 @@ export default function SpecWatchDashboard() {
     { id: 'baselines', label: 'Baselines & Rollback', icon: ImageIcon },
     { id: 'analytics', label: 'Flakiness Analytics', icon: BarChart3 },
     { id: 'fleet', label: 'Worker Fleet & Webhooks', icon: Cpu },
+    ...(canRole(user.role, 'owner') ? [{ id: 'team' as const, label: 'Team', icon: Users }] : []),
   ] as const;
 
   return (
@@ -331,13 +383,20 @@ export default function SpecWatchDashboard() {
             </button>
 
             <div className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-xs">
-              <span className="text-slate-200 font-medium">{user.name}</span>
+              <button
+                type="button"
+                title="Change password"
+                onClick={() => setPasswordOpen(true)}
+                className="font-medium text-slate-200 hover:text-white"
+              >
+                {user.name}
+              </button>
               <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-sky-300">
                 {user.role}
               </span>
               <button
                 type="button"
-                onClick={handleLogout}
+                onClick={() => void handleLogout()}
                 title="Sign out"
                 className="text-slate-400 hover:text-rose-300"
               >
@@ -722,7 +781,11 @@ export default function SpecWatchDashboard() {
         {tab === 'analytics' && <AnalyticsView suites={suites} />}
 
         {tab === 'fleet' && <FleetWebhooksView suites={suites} userRole={user.role} />}
+
+        {tab === 'team' && canRole(user.role, 'owner') && <TeamView currentUserId={user.id} onSelfChanged={() => void syncUser()} />}
       </main>
+
+      {passwordOpen && <PasswordModal onClose={() => setPasswordOpen(false)} />}
 
       <VisualDiffViewer
         job={inspectJob}

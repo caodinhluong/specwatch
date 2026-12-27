@@ -18,8 +18,8 @@
 
 **Decision:**
 - Configure JetStream stream `SPECWATCH_JOBS` with `Retention: WorkQueuePolicy`, `Duplicates: 2m`, and durable pull consumer `specwatch-playwright-workers` (`AckExplicit`, `AckWait: 60s`, `MaxDeliver: 5`, `MaxAckPending: 256`). Workers pull one message per free slot (`consumer.next`) and call `msg.working()` while a job runs, so a job may outlast `AckWait` without being redelivered. See ADR-09 for what happens when a message or a worker is lost.
-- Broadcast lightweight `LiveEvent` JSON envelopes (`run.created`, `run.updated`, `job.started`, `job.completed`, `baseline.updated`) over NATS Core subject `specwatch.events`.
-- Expose `GET /v1/events/stream` as a standard SSE endpoint backed by a per-connection NATS subscription with 15s heartbeat keep-alives so multiple Control Plane replicas can fan out real-time updates seamlessly.
+- Broadcast lightweight `LiveEvent` JSON envelopes (`run.created`, `run.updated`, `job.started`, `job.completed`, `job.reviewed`, `baseline.updated`) over NATS Core subject `specwatch.events`.
+- Expose `GET /v1/events/stream` as a standard SSE endpoint backed by a per-connection NATS subscription with 5s keep-alives (each one also checks that the session still exists) so multiple Control Plane replicas can fan out real-time updates seamlessly.
 
 ---
 
@@ -77,7 +77,7 @@
 
 **Decision:**
 - Hash passwords with `golang.org/x/crypto/scrypt` (`N=16384, r=8, p=1`) + random 16-byte salt and verify via `crypto/subtle.ConstantTimeCompare`.
-- Implement standard HS256 JWT signing/verification with `crypto/hmac` + `crypto/sha256`, enforcing 4-tier RBAC (`viewer < reviewer < admin < owner`) on REST/SSE routes and `X-Worker-Token` constant-time checks on `/v1/internal/*`.
+- Implement standard HS256 JWT signing/verification (what the tokens contain: ADR-13) with `crypto/hmac` + `crypto/sha256`, enforcing 4-tier RBAC (`viewer < reviewer < admin < owner`) on REST/SSE routes and `X-Worker-Token` constant-time checks on `/v1/internal/*`.
 - Sign outgoing Slack, Discord, and Generic failure webhooks with `X-SpecWatch-Signature-256: sha256=<hex>` and persist delivery status/latency/errors in `webhook_deliveries`.
 
 ---
@@ -146,3 +146,21 @@
 - The older webhook signs `<timestamp>.<body>` and refuses requests more than five minutes old.
 
 **Consequence:** a reviewer's approval turns the run green, and re-running the CI job starts a new run against the new baseline. Until then the pull request stays blocked.
+
+---
+
+## ADR-13: Server-Side Sessions and Owner-Managed Accounts
+
+**Context:** Access tokens lived for a day and carried the role, so a demoted, dismissed or compromised user kept their rights until the token expired. Refresh tokens could be copied and used for a week without anybody noticing. Roles could only be changed in the database, and passwords could be guessed without limit.
+
+**Decision:**
+- A session is a row in `sessions`. The access token (15 minutes) contains only its id. Every request reads the session and the user by primary key, so there is nothing to invalidate elsewhere: deleting the row signs the browser out, and roles are always current.
+- The refresh token is signed and carries the generation of the session. Refreshing increments the generation. An older generation means the token was copied, and the session ends. The previous generation stays valid for 30 seconds, because several tabs refresh at the same moment and answers get lost.
+- Accounts are created by owners. There is no mail server to depend on, so the owner passes on a one-time link (72 hours, stored as a hash, one per user), which also serves as password reset. The token sits in the URL fragment and never reaches a server log. Accounts are disabled, not deleted, so the audit trail keeps its meaning.
+- Owners are locked in id order before any account changes, and the acting owner must still be among them. This keeps one active owner even if two demote each other, and stops a request of somebody who has just lost the role.
+- Demo accounts are disabled and signed out when the control plane starts with demo mode off: anyone could have opened a session as the demo owner before.
+- Browser tabs share one session. When one tab signs in as somebody else, the others follow.
+- The dashboard reads the event stream with `fetch`. `EventSource` cannot send a header, so it needed the token in the URL.
+- Sign-in attempts are counted per address (IPv6: per /64) and per account, in memory.
+
+**Consequence:** every API request costs one more indexed query. With several control-plane replicas each one counts attempts for itself. Anyone who can try 30 passwords a minute from three addresses can keep an account from signing in while they do so; sessions that are already open are not affected. If the answer to a refresh is lost and the browser retries after more than 30 seconds, the user has to sign in again and the audit trail shows `session.token_reused` although nothing was stolen.

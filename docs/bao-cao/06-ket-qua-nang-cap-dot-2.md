@@ -75,7 +75,7 @@ Các tiêu chí của lộ trình đều có test:
 
 ### 3.2 Thử nâng cấp từ bản trước
 
-Chạy file control plane của Đợt 1 để tạo baseline và ảnh khác biệt chờ duyệt, rồi khởi động bản mới trên cùng cơ sở dữ liệu. Bốn baseline giữ nguyên ảnh, run mới đạt 4/4. Lần thử này cho thấy ảnh chờ duyệt từ trước bị từ chối oan. Migration đã được bổ sung để xử lý, và phần bổ sung được kiểm bằng integration test chứ chưa thử lại bằng file chạy cũ.
+Chạy file control plane của Đợt 1 để tạo baseline và ảnh khác biệt chờ duyệt, rồi khởi động bản mới trên cùng cơ sở dữ liệu. Bốn baseline giữ nguyên ảnh, run mới đạt 4/4. Lần thử này cho thấy ảnh chờ duyệt từ trước bị từ chối oan. Migration đã được bổ sung để xử lý, và ngày 2026-12-27 đã thử lại bằng file chạy của Đợt 1: baseline giữ nguyên, ảnh chờ duyệt duyệt được.
 
 ### 3.3 Đánh giá độc lập
 

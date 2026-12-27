@@ -29,7 +29,17 @@ type ciClient struct{ SuiteID, TokenName string }
 
 type ciClientKey struct{}
 
-func hashCIToken(token string) string {
+// newToken returns a credential of 256 random bits. Only its hash is stored; because it cannot be guessed, an
+// unsalted hash is enough and allows an indexed lookup.
+func newToken(prefix string) (string, error) {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(secret), nil
+}
+
+func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
 }
@@ -40,11 +50,10 @@ func (s *Server) requireCIToken(next http.Handler) http.Handler {
 		var c ciClient
 		err := pgx.ErrNoRows
 		if strings.HasPrefix(token, ciTokenPrefix) {
-			// The token is 256 random bits, so an unsalted hash is enough and allows an indexed lookup.
 			err = s.Pool.QueryRow(r.Context(), `
 				UPDATE ci_tokens SET last_used_at = NOW()
 				WHERE token_hash = $1 AND revoked_at IS NULL
-				RETURNING suite_id, name`, hashCIToken(token),
+				RETURNING suite_id, name`, hashToken(token),
 			).Scan(&c.SuiteID, &c.TokenName)
 		}
 		if err == pgx.ErrNoRows {
@@ -212,19 +221,18 @@ func (s *Server) handleCreateCIToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required (at most 100 bytes)"})
 		return
 	}
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
+	token, err := newToken(ciTokenPrefix)
+	if err != nil {
 		s.internalError(w, r, err)
 		return
 	}
-	token := ciTokenPrefix + hex.EncodeToString(secret)
 	u := auth.UserFromContext(r.Context())
 
 	t := ciTokenDTO{Name: name, CreatedBy: u.Email}
-	err := s.Pool.QueryRow(r.Context(), `
+	err = s.Pool.QueryRow(r.Context(), `
 		INSERT INTO ci_tokens (suite_id, name, token_hash, created_by)
 		SELECT id, $2, $3, $4 FROM suites WHERE id = $1
-		RETURNING id, created_at`, suiteID, name, hashCIToken(token), u.Email,
+		RETURNING id, created_at`, suiteID, name, hashToken(token), u.Email,
 	).Scan(&t.ID, &t.CreatedAt)
 	if err != nil {
 		s.writeError(w, r, err, "suite not found")

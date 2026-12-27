@@ -9,7 +9,7 @@ SpecWatch expands declarative E2E test specifications across **data matrices × 
 ## Key Engineering Highlights
 
 - **Go 1.23 Control Plane, Matrix Expander & 15-Action DSL:** Computes the Cartesian product of `dataset rows × viewports`, validates 15 Playwright actions (`goto`, `fill`, `click`, `selectOption`, `hover`, `press`, `waitForSelector`, `waitForTimeout`, `assertVisible`, `assertText`, `assertUrl`, `assertAttribute`, `assertCount`, `injectCss`, `screenshot`), interpolates `{{var}}` templates strictly, and rolls up parent run status atomically under PostgreSQL `SELECT ... FOR UPDATE` row locks.
-- **4-Tier RBAC Authentication & Worker Guard:** `scrypt` password hashing + HS256 JWT access/refresh tokens with role hierarchy (`viewer < reviewer < admin < owner`), and `X-Worker-Token` protection on internal worker callbacks. No secret has a built-in default: the control plane and the workers refuse to start without `JWT_SECRET` (≥ 32 chars), `WORKER_TOKEN`, `WEBHOOK_HMAC_SECRET` and the MinIO credentials. Self-registration is off unless `ALLOW_SIGNUP=true` and only ever creates viewers. A token in the query string is accepted by the SSE endpoint only.
+- **4-Tier RBAC, Revocable Sessions & Worker Guard:** `scrypt` password hashing, 15-minute access tokens and rotating refresh tokens backed by a session row, so signing out, changing a role or disabling an account applies to the next request; a refresh token that is used again after its rotation ends the session. Roles are `viewer < reviewer < admin < owner`; owners invite users with one-time links. Sign-in attempts are rate limited per address and per account, and `X-Worker-Token` protection on internal worker callbacks. No secret has a built-in default: the control plane and the workers refuse to start without `JWT_SECRET` (≥ 32 chars), `WORKER_TOKEN`, `WEBHOOK_HMAC_SECRET` and the MinIO credentials. Self-registration is off unless `ALLOW_SIGNUP=true` and only ever creates viewers. A session token is never accepted in a URL.
 - **Dynamic Region Masking (`maskSelectors`) & Dimension-Safe Pixel Diffing:** Resolves CSS mask selectors in real Chromium, lets Playwright paint them out of the capture itself (`mask`, animations disabled, caret hidden) and paints the same boxes, in page coordinates, onto the baseline canvas after `(maxW × maxH)` normalization so moving clocks/timestamps/ads yield **`0.00%` false positives** while real unmasked regressions are flagged cleanly. The comparison fails closed: a baseline that is missing or unreadable fails the job, and a storage outage is retried rather than reported as a pass.
 - **Immutable Baselines & 1-Click Rollback:** Baseline images are stored under their SHA-256 (`baselines/{suiteId}/{sha256}.png`) and never overwritten; `baseline_versions` is the history and `visual_baselines` only points at the version in force. Rolling back moves the pointer, so image and version number cannot disagree, and an old run always shows the baseline it was really compared with. An approval is refused with `409` if the baseline has changed since the diff was made.
 - **Review Workflow:** Reviewers approve a visual diff or reject it with a reason. Every decision is kept in `job_reviews`; runs show `unreviewed` / `rejected` / `approved`, and JUnit tells an unreviewed change from a rejected one.
@@ -39,7 +39,7 @@ flowchart LR
     CP --> S3
 ```
 
-Full architectural decision records (ADR-01 through ADR-12) are documented in [docs/architecture.md](docs/architecture.md).
+Full architectural decision records (ADR-01 through ADR-13) are documented in [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -70,7 +70,9 @@ Demo mode seeds two suites and three accounts and shows **1-click sign-in button
 
 ### Running it for real
 
-Set `AUTO_SEED=false`, create the first owner with `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` (≥ 12 characters), and list the internal hosts your suites are allowed to open in `ALLOWED_TARGET_HOSTS` (same value for the control plane and the workers). There is currently no API to change a user's role; `admin` exists in the hierarchy but can only be assigned in the database.
+Set `AUTO_SEED=false`, create the first owner with `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` (≥ 12 characters), and list the internal hosts your suites are allowed to open in `ALLOWED_TARGET_HOSTS` (same value for the control plane and the workers). With `AUTO_SEED=false` the demo accounts of an earlier trial are disabled and signed out at start-up. Sign in as your owner and add everybody else under **Team**: an invitation is a one-time link with which the user chooses a password. If the only owner loses access, start the control plane once with a different `BOOTSTRAP_OWNER_EMAIL`.
+
+Serve the dashboard and the API over HTTPS through your own reverse proxy, set `ALLOWED_ORIGINS` to the dashboard's origin, and set `TRUSTED_PROXY_HOPS` to the number of proxies that append to `X-Forwarded-For`; otherwise all users share one sign-in limit. The proxy must not buffer `GET /v1/events/stream`.
 
 ### Block pull requests on visual changes
 
@@ -78,7 +80,7 @@ Click **CI** on a suite, create a token, store it as the repository secret `SPEC
 
 ### Upgrading
 
-The control plane migrates the database when it starts (`apps/control-plane/internal/db/migrations`, recorded in `schema_migrations`). Take a database backup first: the previous release cannot run on a migrated schema. Callers of `POST /v1/webhooks/ci` must now send `X-SpecWatch-Timestamp` and sign `<timestamp>.<body>`.
+The control plane migrates the database when it starts (`apps/control-plane/internal/db/migrations`, recorded in `schema_migrations`). Take a database backup first: the previous release cannot run on a migrated schema. Everybody has to sign in again after the upgrade that introduces sessions; behind a reverse proxy set `TRUSTED_PROXY_HOPS` first, or all of them share one sign-in limit. Callers of `POST /v1/webhooks/ci` must now send `X-SpecWatch-Timestamp` and sign `<timestamp>.<body>`.
 
 ### Try the Full Workflow in 30 Seconds
 1. Open http://localhost:3000 and click **Owner Demo** to authenticate — the **`LIVE SSE`** badge illuminates immediately.
@@ -95,11 +97,11 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 
 | Layer | Scope & Stack | Command | Verified Result |
 |---|---|---|---|
-| **Layer 1: Unit** | Go (`auth`, `config`, `matrix`, `junit`, `netguard`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **22 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 76.2%`) |
-| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`) | `make test-web` | **7/7 component tests pass** |
-| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **22 Go integration tests + 6 worker integration tests pass**: migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
+| **Layer 1: Unit** | Go (`api` rate limits, `auth`, `config`, `matrix`, `junit`, `netguard`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **24 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 69.2%`) |
+| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`, `TeamView`, token renewal, live stream) | `make test-web` | **14/14 tests pass** |
+| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **30 Go integration tests + 6 worker integration tests pass**: refresh rotation and reuse, immediate sign-out, one-time links, last-owner protection, sign-in limits, migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
 | **Layer 4: Concurrency Stress** | 24 parallel shard completions (`FOR UPDATE` rollup, 20 concurrent first-baseline bootstraps) + 10 concurrent approvals of the same diff + bulk approvals, single approvals and rollbacks racing on 6 shards; whole Go suite also run with `-race` | Included in `make test-go-int` | **Exact `24/24` rollup, 20 baselines bootstrapped, 1 of 10 approvals wins, no deadlock, every version holds its own image, no data race reported** |
-| **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, reject, approve `v2`, the generated CI step exits 1 on an unreviewed change and 0 after the rollback, Analytics & JUnit XML) |
+| **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, reject, approve `v2`, the generated CI step exits 1 on an unreviewed change and 0 after the rollback, an invited user sets a password and is signed out live when disabled, Analytics & JUnit XML) |
 
 ---
 
@@ -110,11 +112,16 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 | `GET /health` | Public | Liveness plus `demoMode` / `signupEnabled` flags for the login screen; no infrastructure details |
 | `GET /v1/system/status` | Viewer+ | Diagnostics for PostgreSQL, NATS JetStream, MinIO, and online worker count |
 | `GET /demo-target` | Public, demo mode only | Offline deterministic checkout app (`variant`, `plan`, `coupon`, `flakeKey`) |
-| `POST /v1/auth/login`, `/refresh` | Public | Scrypt + HS256 JWT authentication |
+| `POST /v1/auth/login` | Public | Sign in; returns an access and a refresh token. Sign-in endpoints answer `429` after 10 attempts a minute from one address, or 30 on one account |
+| `POST /v1/auth/refresh` | Refresh token | Exchange a refresh token for a new pair; each one works once (30 s grace for parallel tabs) |
+| `POST /v1/auth/set-password` | One-time link | Choose a password after an invitation or a reset; ends all sessions of the account and signs in |
+| `POST /v1/auth/logout`, `/password` | Viewer+ | End this session; change the own password, which signs out all other browsers |
+| `GET /v1/users`, `POST /v1/users`, `PATCH /v1/users/:id` | Owner | List accounts, invite a user, change `role` or `disabled`. The last active owner cannot be demoted or disabled (`409`) |
+| `POST /v1/users/:id/password-link` | Owner | New one-time password link (72 h); replaces an earlier one |
 | `POST /v1/auth/register` | Public, only if `ALLOW_SIGNUP=true` | Self-registration; the new account is always a viewer |
 | `POST /v1/auth/demo-login` | Public, demo mode only | Passwordless sign-in as a seeded demo account (`{"role": "owner" \| "reviewer" \| "viewer"}`) |
 | `GET /v1/auth/me` | Viewer+ | Current authenticated principal |
-| `GET /v1/events/stream` | Viewer+ (`?token=`) | Real-time NATS Core SSE event stream |
+| `GET /v1/events/stream` | Viewer+ | Real-time SSE event stream; closed within seconds when the session ends |
 | `GET /v1/suites`, `POST /v1/suites`, `PATCH /v1/suites/:id`, `DELETE /v1/suites/:id` | Viewer / Admin / Admin / Owner | Manage Data-Driven Playwright suites, masks, retries, schedule & webhooks. Target and webhook URLs pass the destination guard |
 | `POST /v1/suites/:id/runs` | Reviewer+ (`targetOverrideUrl`: Admin+) | Expand `dataset × viewports` matrix and publish shards to NATS JetStream; `varOverrides` may not set `baseUrl` |
 | `GET /v1/runs`, `GET /v1/runs/:id` | Viewer+ | List runs and inspect sharded `job_executions` + Web Vitals + masks |

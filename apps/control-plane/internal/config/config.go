@@ -36,6 +36,9 @@ type Config struct {
 	// AllowedOrigins is the CORS allow-list for the dashboard. Empty means "*" (no credentials are sent
 	// via cookies, the API is bearer-token only).
 	AllowedOrigins []string
+	// TrustedProxyHops is the number of reverse proxies in front of the API that append to X-Forwarded-For.
+	// 0 means callers connect directly and the header is ignored.
+	TrustedProxyHops int
 	// ArtifactURLTTLSec is the signing window of screenshot URLs: each URL is valid for one to two windows.
 	ArtifactURLTTLSec int
 
@@ -87,7 +90,7 @@ func Load() (Config, error) {
 		InternalBaseURL:     getEnv("INTERNAL_BASE_URL", "http://localhost:8080"),
 		WebhookHMACSecret:   os.Getenv("WEBHOOK_HMAC_SECRET"),
 		JWTSecret:           os.Getenv("JWT_SECRET"),
-		JWTExpiresInSec:     getEnvInt("JWT_EXPIRES_IN_SEC", 86400),
+		JWTExpiresInSec:     getEnvInt("JWT_EXPIRES_IN_SEC", 900),
 		RefreshExpiresInSec: getEnvInt("REFRESH_EXPIRES_IN_SEC", 604800),
 		WorkerToken:         os.Getenv("WORKER_TOKEN"),
 		SchedulerTickSec:    getEnvInt("SCHEDULER_TICK_SEC", 30),
@@ -98,6 +101,7 @@ func Load() (Config, error) {
 		BootstrapOwnerPassword: os.Getenv("BOOTSTRAP_OWNER_PASSWORD"),
 		AllowedTargetHosts:     splitList(os.Getenv("ALLOWED_TARGET_HOSTS")),
 		AllowedOrigins:         splitList(os.Getenv("ALLOWED_ORIGINS")),
+		TrustedProxyHops:       getEnvInt("TRUSTED_PROXY_HOPS", 0),
 		ArtifactURLTTLSec:      getEnvInt("ARTIFACT_URL_TTL_SEC", 300),
 
 		JobLeaseSec:           getEnvInt("JOB_LEASE_SEC", 60),

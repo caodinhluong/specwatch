@@ -3,11 +3,11 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caodinhluong/specwatch/control-plane/internal/auth"
@@ -18,7 +18,6 @@ import (
 	"github.com/caodinhluong/specwatch/control-plane/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -33,6 +32,9 @@ type Server struct {
 	Guard *netguard.Policy
 	// HTTPClient delivers outgoing webhooks. When nil, a client derived from Guard is used.
 	HTTPClient *http.Client
+
+	limiter   rateLimiter
+	proxyHint sync.Once
 }
 
 var strictGuard = netguard.NewPolicy(nil)
@@ -73,13 +75,17 @@ func NewRouter(s *Server) http.Handler {
 	}
 
 	r.Route("/v1", func(r chi.Router) {
-		// Public auth endpoints
-		r.Post("/auth/register", s.handleRegister)
-		r.Post("/auth/login", s.handleLogin)
+		// Signing in. Everything here can be used to guess a password or a one-time link, so it is rate limited.
+		r.Group(func(r chi.Router) {
+			r.Use(s.limitAuthAttempts)
+			r.Post("/auth/register", s.handleRegister)
+			r.Post("/auth/login", s.handleLogin)
+			r.Post("/auth/set-password", s.handleSetPassword)
+			if s.Cfg.AutoSeed {
+				r.Post("/auth/demo-login", s.handleDemoLogin)
+			}
+		})
 		r.Post("/auth/refresh", s.handleRefresh)
-		if s.Cfg.AutoSeed {
-			r.Post("/auth/demo-login", s.handleDemoLogin)
-		}
 
 		// Screenshot bytes. No session here: access is carried by the short-lived signature in the URL,
 		// which only authenticated API responses hand out (see artifacts.go).
@@ -106,18 +112,16 @@ func NewRouter(s *Server) http.Handler {
 			r.Post("/internal/workers/heartbeat", s.handleWorkerHeartbeat)
 		})
 
-		// Live event stream. EventSource cannot set headers, so this is the one route that takes ?token=.
+		// Dashboard & API endpoints (session + 4-tier RBAC)
 		r.Group(func(r chi.Router) {
-			r.Use(auth.RequireAuthAllowQueryToken(s.Cfg.JWTSecret))
-			r.Get("/events/stream", s.handleEventStream)
-		})
+			r.Use(s.requireSession)
 
-		// Authenticated dashboard & API endpoints (JWT + 4-tier RBAC)
-		r.Group(func(r chi.Router) {
-			r.Use(auth.RequireAuth(s.Cfg.JWTSecret))
+			r.Post("/auth/logout", s.handleLogout)
+			r.With(s.limitAuthAttempts).Post("/auth/password", s.handleChangePassword)
 
 			// Viewer+ (read-only + JUnit export)
 			r.Get("/auth/me", s.handleMe)
+			r.Get("/events/stream", s.handleEventStream)
 			r.Get("/system/status", s.handleSystemStatus)
 			r.Get("/suites", s.handleListSuites)
 			r.Get("/suites/{id}", s.handleGetSuite)
@@ -153,9 +157,13 @@ func NewRouter(s *Server) http.Handler {
 				r.Get("/audit-logs", s.handleListAuditLogs)
 			})
 
-			// Owner only (destructive suite delete)
+			// Owner only (accounts, destructive suite delete)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole(auth.RoleOwner))
+				r.Get("/users", s.handleListUsers)
+				r.Post("/users", s.handleCreateUser)
+				r.Patch("/users/{id}", s.handleUpdateUser)
+				r.Post("/users/{id}/password-link", s.handleCreatePasswordLink)
 				r.Delete("/suites/{id}", s.handleDeleteSuite)
 			})
 		})
@@ -276,225 +284,6 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// --- Auth Handlers ---
-
-type userDTO struct {
-	ID        string    `json:"id"`
-	Email     string    `json:"email"`
-	Name      string    `json:"name"`
-	Role      auth.Role `json:"role"`
-	CreatedAt time.Time `json:"createdAt"`
-}
-
-func (s *Server) issueTokenPair(u userDTO) (string, string, error) {
-	now := time.Now()
-	base := auth.Claims{
-		Sub:   u.ID,
-		Email: u.Email,
-		Name:  u.Name,
-		Role:  u.Role,
-	}
-	access, err := auth.SignToken(auth.Claims{
-		Sub: base.Sub, Email: base.Email, Name: base.Name, Role: base.Role, Type: "access",
-	}, s.Cfg.JWTSecret, s.Cfg.JWTExpiresInSec, now)
-	if err != nil {
-		return "", "", err
-	}
-	refresh, err := auth.SignToken(auth.Claims{
-		Sub: base.Sub, Email: base.Email, Name: base.Name, Role: base.Role, Type: "refresh",
-	}, s.Cfg.JWTSecret, s.Cfg.RefreshExpiresInSec, now)
-	return access, refresh, err
-}
-
-// handleRegister is closed unless ALLOW_SIGNUP=true, and a self-registered account is always a read-only
-// viewer: it used to be a reviewer, which let any anonymous visitor trigger runs and approve baselines.
-func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !s.Cfg.AllowSignup {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "self-registration is disabled; ask an owner for an account"})
-		return
-	}
-	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		Name     string `json:"name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
-		return
-	}
-	email := strings.ToLower(strings.TrimSpace(body.Email))
-	name := strings.TrimSpace(body.Name)
-	if !strings.Contains(email, "@") || len(body.Password) < 8 || len(name) < 2 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid email, name (>=2 chars), and password (>=8 chars) required"})
-		return
-	}
-
-	hash, err := auth.HashPassword(body.Password)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
-		return
-	}
-
-	var u userDTO
-	var roleStr string
-	err = s.Pool.QueryRow(r.Context(), `
-		INSERT INTO users (email, name, password_hash, role)
-		VALUES ($1, $2, $3, 'viewer')
-		RETURNING id, email, name, role, created_at`,
-		email, name, hash,
-	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &u.CreatedAt)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "email already registered"})
-			return
-		}
-		s.internalError(w, r, err)
-		return
-	}
-	u.Role = auth.Role(roleStr)
-	access, refresh, err := s.issueTokenPair(u)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"user":         u,
-		"accessToken":  access,
-		"refreshToken": refresh,
-		"expiresIn":    s.Cfg.JWTExpiresInSec,
-	})
-}
-
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
-		return
-	}
-	email := strings.ToLower(strings.TrimSpace(body.Email))
-	var u userDTO
-	var roleStr, hash string
-	err := s.Pool.QueryRow(r.Context(), `
-		SELECT id, email, name, role, password_hash, created_at
-		FROM users WHERE email = $1`, email,
-	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &hash, &u.CreatedAt)
-	if err == pgx.ErrNoRows || (err == nil && !auth.VerifyPassword(body.Password, hash)) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid email or password"})
-		return
-	}
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	u.Role = auth.Role(roleStr)
-	access, refresh, err := s.issueTokenPair(u)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user":         u,
-		"accessToken":  access,
-		"refreshToken": refresh,
-		"expiresIn":    s.Cfg.JWTExpiresInSec,
-	})
-}
-
-// handleDemoLogin signs a visitor in as one of the three seeded demo accounts. It is only routed when
-// AUTO_SEED=true, so the dashboard no longer has to ship a shared demo password in its bundle and the demo
-// accounts themselves have no usable password.
-func (s *Server) handleDemoLogin(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Role string `json:"role"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
-		return
-	}
-	email, ok := demo.AccountEmail(auth.Role(body.Role))
-	if !ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "role must be owner, reviewer or viewer"})
-		return
-	}
-	var u userDTO
-	var roleStr string
-	err := s.Pool.QueryRow(r.Context(), `
-		SELECT id, email, name, role, created_at FROM users WHERE email = $1`, email,
-	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &u.CreatedAt)
-	if err != nil {
-		s.writeError(w, r, err, "demo account is not seeded")
-		return
-	}
-	u.Role = auth.Role(roleStr)
-	access, refresh, err := s.issueTokenPair(u)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user":         u,
-		"accessToken":  access,
-		"refreshToken": refresh,
-		"expiresIn":    s.Cfg.JWTExpiresInSec,
-	})
-}
-
-func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		RefreshToken string `json:"refreshToken"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.RefreshToken == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "refreshToken is required"})
-		return
-	}
-	claims, err := auth.VerifyToken(body.RefreshToken, s.Cfg.JWTSecret, "refresh", time.Now())
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired refresh token"})
-		return
-	}
-	var u userDTO
-	var roleStr string
-	err = s.Pool.QueryRow(r.Context(), `
-		SELECT id, email, name, role, created_at FROM users WHERE id = $1`, claims.Sub,
-	).Scan(&u.ID, &u.Email, &u.Name, &roleStr, &u.CreatedAt)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "user no longer exists"})
-		return
-	}
-	u.Role = auth.Role(roleStr)
-	access, refresh, err := s.issueTokenPair(u)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user":         u,
-		"accessToken":  access,
-		"refreshToken": refresh,
-		"expiresIn":    s.Cfg.JWTExpiresInSec,
-	})
-}
-
-func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	claims := auth.UserFromContext(r.Context())
-	if claims == nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthenticated"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"user": map[string]any{
-			"id":    claims.Sub,
-			"email": claims.Email,
-			"name":  claims.Name,
-			"role":  claims.Role,
-		},
-	})
-}
-
 // --- Real-Time SSE over NATS Core ---
 
 func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
@@ -525,7 +314,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "event: connected\ndata: {\"status\":\"connected\",\"timestamp\":\"%s\"}\n\n", time.Now().UTC().Format(time.RFC3339))
 	flusher.Flush()
 
-	pingTicker := time.NewTicker(15 * time.Second)
+	pingTicker := time.NewTicker(5 * time.Second)
 	defer pingTicker.Stop()
 
 	for {
@@ -533,6 +322,10 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-pingTicker.C:
+			// The stream outlives the check made when it was opened: end it with the session.
+			if _, err := s.sessionUser(r.Context(), auth.UserFromContext(r.Context()).SessionID); err == errSignedOut {
+				return
+			}
 			fmt.Fprintf(w, ": ping %d\n\n", time.Now().Unix())
 			flusher.Flush()
 		case ev := <-eventsCh:
