@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { History, Image as ImageIcon, RotateCcw } from 'lucide-react';
 import {
   api,
@@ -30,13 +30,25 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
     if (!suiteId && suites[0]) setSuiteId(suites[0].id);
   }, [suites, suiteId]);
 
+  // The answer for a suite the user has left must not be listed, or rolled back, under the next one.
+  const shownSuite = useRef(suiteId);
+  shownSuite.current = suiteId;
   const loadBaselines = useCallback(async () => {
     if (!suiteId) return;
-    const res = await api.listBaselines(suiteId);
-    setBaselines(res.baselines);
+    try {
+      const res = await api.listBaselines(suiteId);
+      if (shownSuite.current !== suiteId) return;
+      setBaselines(res.baselines);
+      setError(null);
+    } catch (err) {
+      if (shownSuite.current !== suiteId) return;
+      setBaselines([]);
+      setError(err instanceof Error ? err.message : 'Baselines could not be loaded');
+    }
   }, [suiteId]);
 
   useEffect(() => {
+    setBaselines([]);
     void loadBaselines();
   }, [loadBaselines]);
 
@@ -79,7 +91,7 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
+        <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
           {error}
         </div>
       )}
@@ -90,9 +102,11 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
       )}
 
       {baselines.length === 0 ? (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-10 text-center text-sm text-slate-400">
-          No baselines recorded for this suite yet. Run Stable Matrix first to bootstrap v1 baselines.
-        </div>
+        !error && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-10 text-center text-sm text-slate-400">
+            No baselines recorded for this suite yet. Run Stable Matrix first to bootstrap v1 baselines.
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {baselines.map((b) => (

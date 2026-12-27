@@ -38,6 +38,7 @@ export interface StepDef {
   value?: string;
   expected?: string;
   attribute?: string;
+  exact?: boolean;
 }
 
 export interface DatasetRow {
@@ -62,6 +63,8 @@ export interface SuiteItem {
   viewports: ViewportDef[];
   maskSelectors: string[];
   diffThresholdPct: number;
+  /** Absolute limit; 0 means only the percentage counts. */
+  maxDiffPixels: number;
   maxRetries: number;
   scheduleIntervalMin: number;
   webhookUrl: string;
@@ -161,6 +164,9 @@ export interface JobExecution {
   /** Latest reviewer decision on the visual diff, if any. */
   review?: { decision: 'approved' | 'rejected'; reviewer: string; note: string; createdAt: string } | null;
 }
+
+/** A handful of pixels on a long page is not "0.00%". */
+export const formatDiffPct = (pct: number) => (pct > 0 && pct < 0.01 ? '<0.01%' : `${pct.toFixed(2)}%`);
 
 export interface CiTokenItem {
   id: string;
@@ -503,6 +509,7 @@ export const api = {
     viewports: ViewportDef[];
     maskSelectors?: string[];
     diffThresholdPct: number;
+    maxDiffPixels?: number;
     maxRetries?: number;
     scheduleIntervalMin?: number;
     webhookUrl?: string;
@@ -519,6 +526,7 @@ export const api = {
       viewports: ViewportDef[];
       maskSelectors: string[];
       diffThresholdPct: number;
+      maxDiffPixels: number;
       maxRetries: number;
       scheduleIntervalMin: number;
       webhookUrl: string;

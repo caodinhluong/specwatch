@@ -17,7 +17,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { api, artifactUrl, canRole, type JobExecution, type UserRole } from '@/lib/api';
+import { api, artifactUrl, canRole, formatDiffPct, type JobExecution, type UserRole } from '@/lib/api';
 
 type ViewMode = 'slider' | 'onion' | 'side-by-side' | 'diff';
 
@@ -53,6 +53,7 @@ function ReviewBar({ job, canReview, onReviewed }: { job: JobExecution; canRevie
   if (job.status !== 'visual_diff' && !job.review) return null;
   return (
     <div className="space-y-2 border-b border-slate-800 bg-slate-900/40 px-6 py-3 text-xs">
+      {job.errorMessage && <p className="font-semibold text-amber-200">{job.errorMessage}</p>}
       {job.review && (
         <p
           data-testid="review-decision"
@@ -221,12 +222,12 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
               </span>
               <span
                 className={`rounded-md px-2 py-0.5 font-semibold ${
-                  job.diffRatioPct > 0.5
+                  job.status === 'visual_diff'
                     ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                     : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                 }`}
               >
-                {job.diffRatioPct.toFixed(2)}% pixel diff
+                {formatDiffPct(job.diffRatioPct)} pixel diff
               </span>
             </div>
           </div>
@@ -265,10 +266,11 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                     <span>Right: Actual ({100 - sliderPct}%)</span>
                   </div>
 
-                  <div className="relative mx-auto w-full max-w-4xl overflow-hidden rounded-lg border border-slate-700 bg-slate-950 select-none">
-                    <img src={actualSrc} alt="Actual screenshot" className="block w-full h-auto" />
+                  <div className="relative mx-auto grid w-full max-w-4xl items-start overflow-hidden rounded-lg border border-slate-700 bg-slate-950 select-none">
+                    {/* Both images share one grid cell: the longer page decides the height, nothing is cut off. */}
+                    <img src={actualSrc} alt="Actual screenshot" className="block w-full h-auto [grid-area:1/1]" />
                     <div
-                      className="pointer-events-none absolute inset-0 overflow-hidden"
+                      className="pointer-events-none [grid-area:1/1]"
                       style={{ clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}
                     >
                       <img src={baseSrc} alt="Baseline screenshot" className="block w-full h-auto" />
@@ -296,12 +298,12 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                     />
                     <span>Actual Blend ({onionOpacity}%)</span>
                   </div>
-                  <div className="relative mx-auto w-full max-w-4xl overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
-                    <img src={baseSrc} alt="Baseline layer" className="block w-full h-auto" />
+                  <div className="mx-auto grid w-full max-w-4xl items-start overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
+                    <img src={baseSrc} alt="Baseline layer" className="block w-full h-auto [grid-area:1/1]" />
                     <img
                       src={actualSrc}
                       alt="Actual overlay"
-                      className="pointer-events-none absolute inset-0 block w-full h-auto"
+                      className="pointer-events-none block w-full h-auto [grid-area:1/1]"
                       style={{ opacity: onionOpacity / 100 }}
                     />
                   </div>
