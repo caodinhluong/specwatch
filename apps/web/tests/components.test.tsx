@@ -6,7 +6,8 @@ import { AuthGate } from '@/components/AuthGate';
 import { VisualDiffViewer } from '@/components/VisualDiffViewer';
 import { SuiteBuilderModal } from '@/components/SuiteBuilderModal';
 import { BaselinesView } from '@/components/BaselinesView';
-import { api, tokenStore } from '@/lib/api';
+import { CiSnippetModal } from '@/components/CiSnippetModal';
+import { api, tokenStore, type JobExecution, type SuiteItem } from '@/lib/api';
 
 afterEach(() => {
   cleanup();
@@ -66,13 +67,13 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     expect(loginSpy).toHaveBeenCalledWith({ email: 'qa@example.com', password: 'a-real-password' });
   });
 
-  it('VisualDiffViewer switches across Split Slider & Onion Skin, displays Web Vitals/Masks/Flaky, and enforces RBAC on Approve', async () => {
+  it('VisualDiffViewer switches across Split Slider & Onion Skin, displays Web Vitals/Masks/Flaky, and enforces RBAC on review decisions', async () => {
     const approveSpy = vi.spyOn(api, 'approveBaseline').mockResolvedValue({
       approved: true,
       baselineS3Key: 'baselines/s1/pro__desktop.png',
       version: 2,
     });
-    const onApproved = vi.fn();
+    const onReviewed = vi.fn();
     const job = {
       id: 'job-1',
       runId: 'run-1',
@@ -107,7 +108,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     };
 
     const { rerender, container } = render(
-      <VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onApproved={onApproved} />,
+      <VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onReviewed={onReviewed} />,
     );
 
     // Images are loaded through the signed URLs the API handed out, never from a guessable key.
@@ -128,26 +129,81 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
 
     // Reviewer clicks Approve as New Baseline
     fireEvent.click(screen.getByRole('button', { name: /Approve as New Baseline/i }));
-    await waitFor(() => expect(approveSpy).toHaveBeenCalledWith('job-1', 'Approved via Visual Diff Inspector'));
-    expect(onApproved).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(approveSpy).toHaveBeenCalledWith('job-1', ''));
+    expect(onReviewed).toHaveBeenCalledTimes(1);
 
     // Viewer role has Approve disabled
-    rerender(<VisualDiffViewer job={job} userRole="viewer" onClose={vi.fn()} onApproved={onApproved} />);
+    rerender(<VisualDiffViewer job={job} userRole="viewer" onClose={vi.fn()} onReviewed={onReviewed} />);
     expect(screen.getByRole('button', { name: /Approve as New Baseline/i })).toBeDisabled();
 
     // A job whose functional steps failed is not offered for approval at all, whatever its pixel diff.
     rerender(
-      <VisualDiffViewer job={{ ...job, status: 'failed' }} userRole="owner" onClose={vi.fn()} onApproved={onApproved} />,
+      <VisualDiffViewer job={{ ...job, status: 'failed' }} userRole="owner" onClose={vi.fn()} onReviewed={onReviewed} />,
     );
     expect(screen.queryByRole('button', { name: /Approve as New Baseline/i })).not.toBeInTheDocument();
     expect(screen.getByText(/cannot become a baseline/i)).toBeInTheDocument();
 
     // A refusal from the server is shown instead of being swallowed.
     approveSpy.mockRejectedValueOnce(new Error('only a visual_diff job can be approved'));
-    rerender(<VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onApproved={onApproved} />);
+    rerender(<VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onReviewed={onReviewed} />);
     fireEvent.click(screen.getByRole('button', { name: /Approve as New Baseline/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent('only a visual_diff job can be approved');
-    expect(onApproved).toHaveBeenCalledTimes(1);
+    expect(onReviewed).toHaveBeenCalledTimes(1);
+  });
+
+  it('VisualDiffViewer needs a reason to reject, sends it, and shows the decision in force', async () => {
+    const rejectSpy = vi.spyOn(api, 'rejectDiff').mockResolvedValue({ rejected: true });
+    const onReviewed = vi.fn();
+    const job = {
+      id: 'job-1',
+      shardKey: 'pro__desktop',
+      status: 'visual_diff',
+      actualS3Key: 'runs/r/pro__desktop/actual.png',
+      baselineVersion: 3,
+      diffPixels: 10,
+      totalPixels: 100,
+      diffRatioPct: 10,
+    } as JobExecution;
+    const { rerender } = render(<VisualDiffViewer job={job} userRole="reviewer" onClose={vi.fn()} onReviewed={onReviewed} />);
+
+    const reject = screen.getByRole('button', { name: 'Reject' });
+    const note = screen.getByLabelText('Review note');
+    expect(reject).toBeDisabled();
+    fireEvent.change(note, { target: { value: '  logo is cut off ' } });
+    fireEvent.click(reject);
+    await waitFor(() => expect(rejectSpy).toHaveBeenCalledWith('job-1', 'logo is cut off'));
+    expect(onReviewed).toHaveBeenCalledTimes(1);
+
+    // A half-written note must not end up on another shard.
+    fireEvent.change(note, { target: { value: 'for job 1 only' } });
+    rerender(<VisualDiffViewer job={{ ...job, id: 'job-2' }} userRole="reviewer" onClose={vi.fn()} onReviewed={onReviewed} />);
+    expect(screen.getByLabelText('Review note')).toHaveValue('');
+
+    const review = { decision: 'approved' as const, reviewer: 'qa@example.com', note: 'new brand', createdAt: '2026-12-26T10:00:00Z' };
+    rerender(<VisualDiffViewer job={{ ...job, status: 'passed', review }} userRole="reviewer" onClose={vi.fn()} onReviewed={onReviewed} />);
+    expect(screen.getByTestId('review-decision')).toHaveTextContent(/Approved by qa@example.com on .*: new brand/);
+    expect(screen.queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument();
+  });
+
+  it('CiSnippetModal shows a new token once, lists tokens, and offers no token controls to non-admins', async () => {
+    const item = { id: 't1', name: 'GitHub Actions', createdBy: 'o@example.com', createdAt: '2026-12-26T10:00:00Z', lastUsedAt: null };
+    vi.spyOn(api, 'listCiTokens').mockResolvedValueOnce({ tokens: [] }).mockResolvedValue({ tokens: [item] });
+    const createSpy = vi.spyOn(api, 'createCiToken').mockResolvedValue({ token: 'swci_shown_once', ciToken: item });
+    const suite = { id: 's1', name: 'Checkout' } as SuiteItem;
+
+    const { unmount } = render(<CiSnippetModal suite={suite} canManageTokens onClose={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create token' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Create token' }));
+    expect(await screen.findByTestId('new-ci-token')).toHaveTextContent('swci_shown_once');
+    expect(createSpy).toHaveBeenCalledWith('s1', 'GitHub Actions');
+    expect(await screen.findByRole('button', { name: 'Revoke GitHub Actions' })).toBeInTheDocument();
+    unmount();
+
+    const listSpy = vi.spyOn(api, 'listCiTokens').mockClear();
+    render(<CiSnippetModal suite={suite} canManageTokens={false} onClose={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
+    expect(screen.getByText(/secrets\.SPECWATCH_TOKEN/)).toBeInTheDocument();
+    expect(listSpy).not.toHaveBeenCalled();
   });
 
   it('SuiteBuilderModal creates a new suite with dynamic maskSelectors', async () => {
