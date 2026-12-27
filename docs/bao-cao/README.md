@@ -28,6 +28,10 @@ Trong "5 vấn đề lớn nhất" bên dưới, vấn đề 1, 2, 3 và 5 đã 
 
 Đã xong R2-08: phiên thu hồi được ngay, refresh token xoay vòng, quản lý người dùng cho owner, giới hạn tần suất đăng nhập. Chi tiết: [07-ket-qua-tai-khoan-va-phien.md](07-ket-qua-tai-khoan-va-phien.md).
 
+## Cập nhật giám sát (2026-12-27)
+
+Đã xong phần giám sát của R2-07: log JSON có mã yêu cầu, số đo Prometheus, tách `/healthz` và `/readyz`, lint trong CI. Chi tiết: [08-ket-qua-giam-sat.md](08-ket-qua-giam-sat.md).
+
 ## Dự án giải bài toán gì
 
 SpecWatch là hệ thống chạy kiểm thử hồi quy giao diện (visual regression) kết hợp kiểm thử chức năng E2E theo dữ liệu, dành cho nhóm QA/frontend. Người dùng khai báo một *suite* (danh sách bước Playwright dạng DSL + bảng dữ liệu + danh sách viewport); control plane viết bằng Go nhân chéo `dòng dữ liệu × viewport` thành các *shard*, đẩy vào NATS JetStream; worker Node.js mở Chromium, chạy các bước, chụp ảnh toàn trang, so với ảnh gốc (baseline) trên MinIO bằng `pixelmatch`, rồi báo kết quả về. Người duyệt xem ảnh lệch trên bảng điều khiển Next.js và duyệt ảnh mới thành baseline (có đánh số phiên bản và hoàn tác).
@@ -69,3 +73,6 @@ Dự án là bản demo portfolio chạy được luồng chính, **chưa an to�
 | [03-cong-nghe.md](03-cong-nghe.md) | Bảng công nghệ kèm phiên bản, cách dùng, kiểm thử, CI/CD, biến môi trường |
 | [04-danh-gia-va-lo-trinh-nang-cap.md](04-danh-gia-va-lo-trinh-nang-cap.md) | Đối chiếu README ↔ mã, danh sách lỗi/rủi ro, nợ kỹ thuật, lộ trình 3 đợt, top 5 việc đầu tiên |
 | [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md) | Kết quả Đợt 1: những gì đã đổi, bằng chứng kiểm chứng trước/sau, khác biệt so với lộ trình, phần chưa làm, lưu ý khi cập nhật |
+| [06-ket-qua-nang-cap-dot-2.md](06-ket-qua-nang-cap-dot-2.md) | Kết quả Đợt 2, phần nền: migration, baseline bất biến, vòng duyệt, cổng CI |
+| [07-ket-qua-tai-khoan-va-phien.md](07-ket-qua-tai-khoan-va-phien.md) | Kết quả phần tài khoản, phiên đăng nhập, giới hạn tần suất |
+| [08-ket-qua-giam-sat.md](08-ket-qua-giam-sat.md) | Kết quả phần giám sát: log, số đo, kiểm tra sẵn sàng, lint |

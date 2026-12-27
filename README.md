@@ -39,7 +39,7 @@ flowchart LR
     CP --> S3
 ```
 
-Full architectural decision records (ADR-01 through ADR-13) are documented in [docs/architecture.md](docs/architecture.md).
+Full architectural decision records (ADR-01 through ADR-14) are documented in [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -53,7 +53,7 @@ make up    # docker compose up --build --scale worker=2
 `.env.example` enables **demo mode** (`AUTO_SEED=true`) and binds every published port to `127.0.0.1`.
 
 - **Dashboard & Visual Diff Inspector:** http://localhost:3000
-- **Go Control Plane API & Health:** http://localhost:8080/health
+- **Go Control Plane API:** http://localhost:8080/readyz answers `ready` once it is up
 - **Built-in Demo Target App (Live Clock + Flake Simulator, demo mode only):** http://localhost:8080/demo-target?variant=stable&plan=pro&coupon=SAVE20
 - **MinIO Console:** http://localhost:9001 (credentials: `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` from `.env`)
 - **NATS JetStream Monitor:** http://localhost:8222
@@ -73,6 +73,26 @@ Demo mode seeds two suites and three accounts and shows **1-click sign-in button
 Set `AUTO_SEED=false`, create the first owner with `BOOTSTRAP_OWNER_EMAIL` / `BOOTSTRAP_OWNER_PASSWORD` (≥ 12 characters), and list the internal hosts your suites are allowed to open in `ALLOWED_TARGET_HOSTS` (same value for the control plane and the workers). With `AUTO_SEED=false` the demo accounts of an earlier trial are disabled and signed out at start-up. Sign in as your owner and add everybody else under **Team**: an invitation is a one-time link with which the user chooses a password. If the only owner loses access, start the control plane once with a different `BOOTSTRAP_OWNER_EMAIL`.
 
 Serve the dashboard and the API over HTTPS through your own reverse proxy, set `ALLOWED_ORIGINS` to the dashboard's origin, and set `TRUSTED_PROXY_HOPS` to the number of proxies that append to `X-Forwarded-For`; otherwise all users share one sign-in limit. The proxy must not buffer `GET /v1/events/stream`.
+
+### Monitoring
+
+The control plane and the workers write **one JSON object per line** to stdout. Every API request has one log line and an id that is also returned as `X-Request-Id`; error answers name it, so a user's report leads to the cause. Workers log `jobId` and `runId` with everything they say about a job. Query strings, tokens and webhook URLs are not logged.
+
+| Probe | Answers 200 when | Use it for |
+|---|---|---|
+| `GET /healthz` | the process serves requests | restarting the container |
+| `GET /readyz` | Postgres, the NATS consumer and the storage bucket answer | sending traffic, start-up order |
+
+Set `METRICS_ADDR` (for example `:9100`) to serve `/metrics` for Prometheus. It has its own port because it has no login: keep that port private. Docker Compose serves it on `control-plane:9100` inside the Compose network only. Every replica reports the shared state of jobs, queue and workers, so aggregate those gauges with `max`, not `sum`.
+
+| Worth an alert | Expression |
+|---|---|
+| A dependency is down | `min by (dependency) (specwatch_dependency_up) == 0` |
+| Nobody works on the queue | `max(specwatch_jobs{status="queued"}) > 0 and max(specwatch_workers_online) == 0` |
+| Jobs wait too long, add workers | `max(specwatch_jobs_oldest_queued_seconds) > 300` |
+| Workers lose jobs | `sum(increase(specwatch_jobs_reaped_total{action!="published"}[15m])) > 0` |
+| The API fails | `sum(rate(specwatch_http_requests_total{status=~"5.."}[5m])) > 0` |
+| Notifications do not arrive | `sum(increase(specwatch_webhook_deliveries_total{status="failed"}[15m])) > 0` |
 
 ### Block pull requests on visual changes
 
@@ -97,9 +117,9 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 
 | Layer | Scope & Stack | Command | Verified Result |
 |---|---|---|---|
-| **Layer 1: Unit** | Go (`api` rate limits, `auth`, `config`, `matrix`, `junit`, `netguard`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **24 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 69.2%`) |
+| **Layer 1: Unit** | Go (`api` rate limits & request log, `auth`, `config`, `matrix`, `junit`, `netguard`, `telemetry`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **27 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 69.2%`) |
 | **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`, `TeamView`, token renewal, live stream) | `make test-web` | **14/14 tests pass** |
-| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **30 Go integration tests + 6 worker integration tests pass**: refresh rotation and reuse, immediate sign-out, one-time links, last-owner protection, sign-in limits, migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
+| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **34 Go integration tests + 6 worker integration tests pass**: probes and metrics against real dependencies, prompt shutdown, refresh rotation and reuse, immediate sign-out, one-time links, last-owner protection, sign-in limits, migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
 | **Layer 4: Concurrency Stress** | 24 parallel shard completions (`FOR UPDATE` rollup, 20 concurrent first-baseline bootstraps) + 10 concurrent approvals of the same diff + bulk approvals, single approvals and rollbacks racing on 6 shards; whole Go suite also run with `-race` | Included in `make test-go-int` | **Exact `24/24` rollup, 20 baselines bootstrapped, 1 of 10 approvals wins, no deadlock, every version holds its own image, no data race reported** |
 | **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, reject, approve `v2`, the generated CI step exits 1 on an unreviewed change and 0 after the rollback, an invited user sets a password and is signed out live when disabled, Analytics & JUnit XML) |
 
@@ -109,7 +129,8 @@ SpecWatch ships with five test layers. Results below were measured on 2026-12-26
 
 | Method & Path | Auth / Role | Purpose |
 |---|---|---|
-| `GET /health` | Public | Liveness plus `demoMode` / `signupEnabled` flags for the login screen; no infrastructure details |
+| `GET /healthz`, `/readyz` | Public | Liveness and readiness probes, see [Monitoring](#monitoring) |
+| `GET /health` | Public | State plus `demoMode` / `signupEnabled` flags for the login screen; no infrastructure details |
 | `GET /v1/system/status` | Viewer+ | Diagnostics for PostgreSQL, NATS JetStream, MinIO, and online worker count |
 | `GET /demo-target` | Public, demo mode only | Offline deterministic checkout app (`variant`, `plan`, `coupon`, `flakeKey`) |
 | `POST /v1/auth/login` | Public | Sign in; returns an access and a refresh token. Sign-in endpoints answer `429` after 10 attempts a minute from one address, or 30 on one account |

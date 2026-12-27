@@ -8,6 +8,7 @@
 >
 > - **Đã xong ở Đợt 2 (R2-01, R2-02, R2-03, R2-06):** BUG-08, BUG-09, BUG-13, BUG-21; DEBT-01, DEBT-02; SEC-08 phần token theo suite và chống phát lại (secret webhook gửi đi vẫn lưu rõ). Xem [06-ket-qua-nang-cap-dot-2.md](06-ket-qua-nang-cap-dot-2.md).
 > - **Đã xong R2-08:** SEC-06, SEC-07. Xem [07-ket-qua-tai-khoan-va-phien.md](07-ket-qua-tai-khoan-va-phien.md).
+> - **R2-07, xong phần giám sát:** DEBT-05. Phần tách tầng (DEBT-03) chưa làm. Xem [08-ket-qua-giam-sat.md](08-ket-qua-giam-sat.md).
 >
 > Chi tiết thay đổi, bằng chứng trước/sau, khác biệt so với lộ trình và phần chưa kiểm chứng: [05-ket-qua-nang-cap-dot-1.md](05-ket-qua-nang-cap-dot-1.md). Mục 5 "Giới hạn của lần phân tích này" phản ánh thời điểm phân tích; nay Go test, integration test, E2E và build image control plane/web đều đã chạy được qua Docker.
 
