@@ -308,7 +308,8 @@ func TestIntegrationFullPipelineBaselinesRollbackSSEWebhookAndJUnit(t *testing.T
 	// Subscribe to real SSE stream over NATS Core
 	sseCtx, sseCancel := context.WithCancel(ctx)
 	defer sseCancel()
-	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.httpSrv.URL+"/v1/events/stream?token="+env.ownerTok, nil)
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, env.httpSrv.URL+"/v1/events/stream", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+env.ownerTok)
 	sseResp, err := env.client.Do(sseReq)
 	if err != nil || sseResp.StatusCode != 200 {
 		t.Fatalf("SSE connect failed: err=%v status=%v", err, sseResp)

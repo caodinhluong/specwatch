@@ -269,9 +269,11 @@ func TestIntegrationInternalDetailsNeedAuthentication(t *testing.T) {
 		t.Fatalf("owner should read audit logs, got %d", resp.StatusCode)
 	}
 
-	// A token in the query string is accepted by the SSE route only.
-	if code, _ := env.rawGet(t, "/v1/suites?token="+env.ownerTok); code != http.StatusUnauthorized {
-		t.Fatalf("?token= must not authenticate regular routes, got %d", code)
+	// A token in the query string is never accepted: URLs end up in logs.
+	for _, path := range []string{"/v1/suites", "/v1/events/stream"} {
+		if code, _ := env.rawGet(t, path+"?token="+env.ownerTok); code != http.StatusUnauthorized {
+			t.Fatalf("?token= must not authenticate %s, got %d", path, code)
+		}
 	}
 
 	// Malformed identifiers are client errors, not database errors echoed back.

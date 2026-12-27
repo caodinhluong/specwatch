@@ -34,18 +34,15 @@ func TestJWTSignAndVerify(t *testing.T) {
 	secret := "unit-test-secret"
 	now := time.Unix(1700000000, 0)
 	tok, err := SignToken(Claims{
-		Sub:   "user-1",
-		Email: "owner@specwatch.dev",
-		Name:  "Alex",
-		Role:  RoleOwner,
-		Type:  "access",
+		Session: "session-1",
+		Type:    "access",
 	}, secret, 3600, now)
 	if err != nil {
 		t.Fatalf("SignToken error: %v", err)
 	}
 
 	got, err := VerifyToken(tok, secret, "access", now.Add(30*time.Second))
-	if err != nil || got.Sub != "user-1" || got.Role != RoleOwner {
+	if err != nil || got.Session != "session-1" {
 		t.Fatalf("VerifyToken unexpected result: claims=%+v err=%v", got, err)
 	}
 	if _, err := VerifyToken(tok, secret, "refresh", now.Add(30*time.Second)); err == nil {
@@ -112,33 +109,13 @@ func TestWorkerTokenMiddlewareFailsClosedWhenUnset(t *testing.T) {
 	}
 }
 
-func TestQueryTokenOnlyAcceptedWhereExplicitlyAllowed(t *testing.T) {
-	secret := "unit-test-secret"
-	tok, err := SignToken(Claims{Sub: "u1", Role: RoleViewer, Type: "access"}, secret, 3600, time.Now())
+func TestVerifyTokenRefusesTokensWithoutASession(t *testing.T) {
+	now := time.Now()
+	tok, err := SignToken(Claims{Type: "access"}, "unit-test-secret", 3600, now)
 	if err != nil {
-		t.Fatalf("SignToken: %v", err)
+		t.Fatal(err)
 	}
-	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-
-	headerOnly := RequireAuth(secret)(ok)
-	rec := httptest.NewRecorder()
-	headerOnly.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/suites?token="+tok, nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("?token= must be rejected on regular routes, got %d", rec.Code)
-	}
-
-	withHeader := httptest.NewRequest(http.MethodGet, "/v1/suites", nil)
-	withHeader.Header.Set("Authorization", "Bearer "+tok)
-	rec = httptest.NewRecorder()
-	headerOnly.ServeHTTP(rec, withHeader)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("Authorization header should be accepted, got %d", rec.Code)
-	}
-
-	sse := RequireAuthAllowQueryToken(secret)(ok)
-	rec = httptest.NewRecorder()
-	sse.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/events/stream?token="+tok, nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("?token= should be accepted on the SSE route, got %d", rec.Code)
+	if _, err := VerifyToken(tok, "unit-test-secret", "access", now); err == nil {
+		t.Fatal("a token of an earlier release names no session and must be refused")
 	}
 }

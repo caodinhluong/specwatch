@@ -243,7 +243,7 @@ func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool, password string) err
 		_, err := pool.Exec(ctx, `
 			INSERT INTO users (email, name, password_hash, role)
 			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = EXCLUDED.role`,
+			ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = EXCLUDED.role, disabled_at = NULL`,
 			u.email, u.name, hash, string(u.role),
 		)
 		if err != nil {
@@ -251,6 +251,21 @@ func SeedDemoUsers(ctx context.Context, pool *pgxpool.Pool, password string) err
 		}
 	}
 	return nil
+}
+
+// RetireDemoUsers disables the demo accounts and ends their sessions. Anyone could sign in as the demo owner
+// while demo mode was on, so none of that may carry over when the same database goes into real use.
+func RetireDemoUsers(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	var emails []string
+	for _, a := range demoAccounts {
+		emails = append(emails, a.email)
+	}
+	tag, err := pool.Exec(ctx, `
+		WITH demo AS (SELECT id FROM users WHERE email = ANY($1)),
+		     s AS (DELETE FROM sessions WHERE user_id IN (SELECT id FROM demo)),
+		     l AS (DELETE FROM password_links WHERE user_id IN (SELECT id FROM demo))
+		UPDATE users SET disabled_at = NOW() WHERE id IN (SELECT id FROM demo) AND disabled_at IS NULL`, emails)
+	return tag.RowsAffected(), err
 }
 
 // RandomPassword returns 32 hex characters from crypto/rand.

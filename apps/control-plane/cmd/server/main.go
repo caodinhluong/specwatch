@@ -59,6 +59,10 @@ func main() {
 		if err := demo.SeedDemoSuites(ctx, pool, cfg.InternalBaseURL); err != nil {
 			log.Printf("[specwatch-cp] Warning: demo suite seed failed: %v", err)
 		}
+	} else if n, err := demo.RetireDemoUsers(ctx, pool); err != nil {
+		log.Fatalf("[specwatch-cp] retiring demo accounts: %v", err)
+	} else if n > 0 {
+		log.Printf("[specwatch-cp] Demo mode is off: disabled %d demo account(s). Create your own owner with BOOTSTRAP_OWNER_EMAIL if there is none.", n)
 	}
 
 	guard := netguard.NewPolicy(cfg.AllowedTargetHosts)
