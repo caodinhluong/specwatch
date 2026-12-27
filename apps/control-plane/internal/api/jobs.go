@@ -126,6 +126,19 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, err)
 		return
 	}
+	// Where the baseline was masked: a date that got shorter leaves a strip of the old, wider mask behind.
+	baselineMasks := json.RawMessage("[]")
+	if baselineVersion != nil {
+		err = tx.QueryRow(r.Context(), `
+			SELECT j.masked_boxes_json
+			FROM baseline_versions v JOIN job_executions j ON j.id = v.approved_from_job_id
+			WHERE v.suite_id = $1 AND v.shard_key = $2 AND v.version_num = $3`, suiteID, shardKey, *baselineVersion,
+		).Scan(&baselineMasks)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			s.internalError(w, r, err)
+			return
+		}
+	}
 
 	if _, err = tx.Exec(r.Context(), `
 		UPDATE job_executions
@@ -159,6 +172,7 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 		"skip":          false,
 		"cancelled":     false,
 		"baselineS3Key": baselineKey,
+		"baselineMasks": baselineMasks,
 		"leaseSec":      s.leaseSec(),
 		"maxRuntimeSec": s.maxRuntimeSec(),
 	})

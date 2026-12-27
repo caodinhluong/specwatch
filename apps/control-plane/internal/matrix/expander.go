@@ -20,8 +20,9 @@ type Step struct {
 	Action    string `json:"action"` // goto | fill | click | selectOption | hover | press | waitForSelector | waitForTimeout | assertVisible | assertText | assertUrl | assertAttribute | assertCount | injectCss | screenshot
 	Target    string `json:"target,omitempty"`
 	Value     string `json:"value,omitempty"`
-	Expected  string `json:"expected,omitempty"`
+	Expected  string `json:"expected,omitempty"` // for goto: the HTTP status, if an error page is what is being tested
 	Attribute string `json:"attribute,omitempty"`
+	Exact     bool   `json:"exact,omitempty"` // text, URL and attribute assertions: equal instead of contains
 }
 
 var SupportedActions = map[string]bool{
@@ -206,6 +207,7 @@ func ExpandMatrix(
 					Value:     value,
 					Expected:  expected,
 					Attribute: attr,
+					Exact:     st.Exact,
 				})
 			}
 

@@ -158,6 +158,8 @@ func TestIntegrationMigrateDatabaseOfAnEarlierRelease(t *testing.T) {
 		`SELECT status FROM job_executions WHERE id = '` + jobID + `'`:             "failed",
 		`SELECT status || ' ' || failed_jobs FROM runs WHERE id = '` + runID + `'`: "failed 1",
 		`SELECT role FROM users`: "viewer",
+		// A suite somebody tuned keeps its behaviour; only new ones get the absolute limit.
+		`SELECT max_diff_pixels::text FROM suites`: "0",
 		// The image in force before the upgrade is still the one in force after it.
 		`SELECT string_agg(b.shard_key || '=v' || v.version_num || ':' || v.s3_key || ':' || v.height, ' ' ORDER BY b.shard_key)
 		 FROM visual_baselines b JOIN baseline_versions v
