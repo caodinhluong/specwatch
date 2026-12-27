@@ -180,3 +180,19 @@
 - Event streams and waiting CI requests end when the process receives SIGTERM. Before that, one open dashboard delayed every shutdown until the timeout.
 
 **Consequence:** when storage is down, `/readyz` takes every replica out of a load balancer, although parts of the dashboard would still work. A control plane that cannot store or show screenshots is treated as not usable. Workers have no metrics endpoint; what they do is visible through heartbeats and job results on the control plane.
+
+## ADR-15: What Counts as a Visual Change
+
+**Context:** Comparisons used one limit, a percentage of the page, with a generous colour tolerance (0.12 on the `pixelmatch` scale), and ignored every pixel that looked like anti-aliasing. One changed digit alters about fifty pixels, 0.005 % of a 1280x800 page. A 70x70 block that changes colour completely is 0.48 % and passed the default limit of 0.5 %. A white page turning light grey, or a button taking another shade of blue, counted as no change at all, and so did a white page that grew by half its height, because transparent padding is compared as white.
+
+Measured in the worker's image: 36 pairs of captures of an unchanged page, taken by two browsers, are identical to the pixel. Nothing has to be tolerated for the sake of rendering noise.
+
+**Decision:**
+- New suites allow 5 changed pixels (`maxDiffPixels`); turning a full stop into a comma in 12px text is about ten. The percentage stays, and whichever limit is exceeded first decides. Existing suites start with 0 (no absolute limit), because their owners chose a tolerance.
+- Anti-aliased pixels count, because small glyphs consist of little else. The colour tolerance is 0.01 for every suite, about two grey levels.
+- A changed page size is always a visual diff, whatever the limits are. What only one of the two pages covers is painted as changed.
+- The worker says why a shard is a visual diff, because "0.00 %" on its own is not a reason.
+- `/start` also returns where the baseline had been masked. A masked date that became shorter would otherwise leave a strip of the old mask that counts as a change. The baseline's box is only used for an element that was resized in place (same start, end or centre on both axes). If it moved, its old place shows something else, and hiding that would hide real changes.
+- `goto` fails on every HTTP status from 400 unless the step names that status in `expected`. A login or "not found" page must not become a baseline by accident. After a failed action the remaining steps are skipped; a failed assertion lets the others run. Assertions wait up to 5 seconds for the right value.
+
+**Consequence:** the first runs after an upgrade can report changes that were there before but went unnoticed; approving them once is enough. Content that changes on every load has to be masked. What is behind a mask can still change unnoticed. Baselines captured with another browser release or other fonts differ everywhere, so updating the worker image means approving the baselines again. Comparing runs on the worker's main thread: about 0.3 s for a normal page, 7 s for one of 20,000 pixels height, during which the other jobs of that worker wait.

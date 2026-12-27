@@ -4,13 +4,15 @@
 
 SpecWatch expands declarative E2E test specifications across **data matrices × multi-viewport grids** into parallel sharded browser jobs on NATS JetStream, executes them in isolated headless Chromium contexts with **dynamic CSS region masking**, **automatic flake-detection retries**, and **navigation-timing telemetry**, computes dimension-safe pixel diffs via `pixelmatch`, archives immutable baseline versions in MinIO S3 with **1-click rollback**, streams live execution updates over **NATS Core SSE**, exports **CI-standard JUnit XML**, and dispatches **HMAC-SHA256 signed Slack/Discord/Generic webhooks**.
 
+![A run with two failed shards and two visual diffs](docs/images/run-matrix.png)
+
 ---
 
 ## Key Engineering Highlights
 
 - **Go 1.23 Control Plane, Matrix Expander & 15-Action DSL:** Computes the Cartesian product of `dataset rows × viewports`, validates 15 Playwright actions (`goto`, `fill`, `click`, `selectOption`, `hover`, `press`, `waitForSelector`, `waitForTimeout`, `assertVisible`, `assertText`, `assertUrl`, `assertAttribute`, `assertCount`, `injectCss`, `screenshot`), interpolates `{{var}}` templates strictly, and rolls up parent run status atomically under PostgreSQL `SELECT ... FOR UPDATE` row locks.
 - **4-Tier RBAC, Revocable Sessions & Worker Guard:** `scrypt` password hashing, 15-minute access tokens and rotating refresh tokens backed by a session row, so signing out, changing a role or disabling an account applies to the next request; a refresh token that is used again after its rotation ends the session. Roles are `viewer < reviewer < admin < owner`; owners invite users with one-time links. Sign-in attempts are rate limited per address and per account, and `X-Worker-Token` protection on internal worker callbacks. No secret has a built-in default: the control plane and the workers refuse to start without `JWT_SECRET` (≥ 32 chars), `WORKER_TOKEN`, `WEBHOOK_HMAC_SECRET` and the MinIO credentials. Self-registration is off unless `ALLOW_SIGNUP=true` and only ever creates viewers. A session token is never accepted in a URL.
-- **Dynamic Region Masking (`maskSelectors`) & Dimension-Safe Pixel Diffing:** Resolves CSS mask selectors in real Chromium, lets Playwright paint them out of the capture itself (`mask`, animations disabled, caret hidden) and paints the same boxes, in page coordinates, onto the baseline canvas after `(maxW × maxH)` normalization so moving clocks/timestamps/ads yield **`0.00%` false positives** while real unmasked regressions are flagged cleanly. The comparison fails closed: a baseline that is missing or unreadable fails the job, and a storage outage is retried rather than reported as a pass.
+- **Dynamic Region Masking (`maskSelectors`) & Dimension-Safe Pixel Diffing:** Resolves CSS mask selectors in real Chromium, lets Playwright paint them out of the capture itself (`mask`, animations disabled, caret hidden) and paints the same boxes, in page coordinates, onto the baseline canvas after `(maxW × maxH)` normalization so moving clocks/timestamps/ads yield **`0.00%` false positives** while real unmasked regressions are flagged cleanly. A shard is a visual diff as soon as one limit is exceeded: the percentage (`diffThresholdPct`), the absolute number of changed pixels (`maxDiffPixels`, 5 for a new suite, 0 = off), or a page whose size changed. The reason is shown on the shard, in the inspector and in JUnit. The comparison fails closed: a baseline that is missing or unreadable fails the job, and a storage outage is retried rather than reported as a pass.
 - **Immutable Baselines & 1-Click Rollback:** Baseline images are stored under their SHA-256 (`baselines/{suiteId}/{sha256}.png`) and never overwritten; `baseline_versions` is the history and `visual_baselines` only points at the version in force. Rolling back moves the pointer, so image and version number cannot disagree, and an old run always shows the baseline it was really compared with. An approval is refused with `409` if the baseline has changed since the diff was made.
 - **Review Workflow:** Reviewers approve a visual diff or reject it with a reason. Every decision is kept in `job_reviews`; runs show `unreviewed` / `rejected` / `approved`, and JUnit tells an unreviewed change from a rejected one.
 - **CI Gate:** A per-suite machine token (only its hash is stored, revocable) starts a run, waits for it with long polling and downloads the JUnit report. The dashboard generates a GitHub Actions job that fails until every shard has passed.
@@ -39,7 +41,7 @@ flowchart LR
     CP --> S3
 ```
 
-Full architectural decision records (ADR-01 through ADR-14) are documented in [docs/architecture.md](docs/architecture.md).
+Full architectural decision records (ADR-01 through ADR-15) are documented in [docs/architecture.md](docs/architecture.md).
 
 ---
 
@@ -102,6 +104,8 @@ Click **CI** on a suite, create a token, store it as the repository secret `SPEC
 
 The control plane migrates the database when it starts (`apps/control-plane/internal/db/migrations`, recorded in `schema_migrations`). Take a database backup first: the previous release cannot run on a migrated schema. Everybody has to sign in again after the upgrade that introduces sessions; behind a reverse proxy set `TRUSTED_PROXY_HOPS` first, or all of them share one sign-in limit. Callers of `POST /v1/webhooks/ci` must now send `X-SpecWatch-Timestamp` and sign `<timestamp>.<body>`.
 
+The release that adds `maxDiffPixels` compares more strictly, so the first runs after it can report differences that were there before and went unnoticed; review and approve them once. For every suite, a changed page size is now a visual diff and the colour tolerance is much smaller; the absolute pixel limit stays off for suites that already exist. A `goto` that receives a status from 400 up fails: put the status into the step's *HTTP status* field if an error page is what you test. Upgrade the workers together with the control plane, because an older worker ignores the new step options.
+
 ### Try the Full Workflow in 30 Seconds
 1. Open http://localhost:3000 and click **Owner Demo** to authenticate — the **`LIVE SSE`** badge illuminates immediately.
 2. Open **Worker Fleet & Webhooks** to confirm your live Playwright Chromium workers are reporting heartbeats (`ONLINE`).
@@ -111,15 +115,19 @@ The control plane migrates the database when it starts (`apps/control-plane/inte
 
 ---
 
+![Inspector: baseline on the left, new capture on the right, and the reason above](docs/images/diff-inspector.png)
+
+![Suite builder: every action shows the inputs it has](docs/images/suite-builder.png)
+
 ## 5-Layer Testing Pyramid & Verified Results
 
-SpecWatch ships with five test layers. Results below were measured on 2026-12-26 against Postgres 16, NATS 2.10 and MinIO from `docker-compose.yml`:
+SpecWatch ships with five test layers. Results below were measured on 2026-12-27 against Postgres 16, NATS 2.10 and MinIO from `docker-compose.yml`:
 
 | Layer | Scope & Stack | Command | Verified Result |
 |---|---|---|---|
-| **Layer 1: Unit** | Go (`api` rate limits & request log, `auth`, `config`, `matrix`, `junit`, `netguard`, `telemetry`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **27 Go unit tests + 71 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 69.2%`) |
-| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`, `TeamView`, token renewal, live stream) | `make test-web` | **14/14 tests pass** |
-| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **34 Go integration tests + 6 worker integration tests pass**: probes and metrics against real dependencies, prompt shutdown, refresh rotation and reuse, immediate sign-out, one-time links, last-owner protection, sign-in limits, migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
+| **Layer 1: Unit** | Go (`api` rate limits & request log, `auth`, `config`, `matrix`, `junit`, `netguard`, `telemetry`, `webhook`) + Worker (`pixelmatch` diff & masking, egress policy & proxy, job lifecycle, config) | `make test-go && make test-worker` | **27 Go unit tests + 75 worker unit tests pass** (coverage: `config 92.3%`, `junit 93.3%`, `netguard 91.1%`, `matrix 90.5%`, `webhook 84.8%`, `auth 69.2%`) |
+| **Layer 2: Component** | Next.js 15 Dashboard (Vitest + React Testing Library + happy-dom: `AuthGate`, `VisualDiffViewer`, `SuiteBuilderModal`, `BaselinesView`, `CiSnippetModal`, `TeamView`, token renewal, live stream) | `make test-web` | **19/19 tests pass** |
+| **Layer 3: Real Multi-Service Integration** | Go Control Plane (`-tags=integration`) vs real Postgres + NATS + MinIO; Worker vs real Chromium + MinIO (`chromium.int.test.ts`) and vs real NATS JetStream (`consumer.int.test.ts`) | `make test-go-int && make test-worker-int` | **35 Go integration tests + 9 worker integration tests pass**: one changed character of 12px text, resized masks, error pages, late content, probes and metrics against real dependencies, prompt shutdown, refresh rotation and reuse, immediate sign-out, one-time links, last-owner protection, sign-in limits, migration of an empty and of an earlier-release database, stale approvals, rejections, CI tokens and waiting, webhook replays, SSRF rejections, signed artifact URLs, job state machine & idempotent callbacks, baseline bootstrap rules, reaper sweeps, masking below the fold, fail-closed compare, egress proxy incl. redirects, exactly-once execution when jobs outlast the ack deadline |
 | **Layer 4: Concurrency Stress** | 24 parallel shard completions (`FOR UPDATE` rollup, 20 concurrent first-baseline bootstraps) + 10 concurrent approvals of the same diff + bulk approvals, single approvals and rollbacks racing on 6 shards; whole Go suite also run with `-race` | Included in `make test-go-int` | **Exact `24/24` rollup, 20 baselines bootstrapped, 1 of 10 approvals wins, no deadlock, every version holds its own image, no data race reported** |
 | **Layer 5: Real Browser E2E** | Full stack (Postgres + NATS + MinIO + Go Control Plane + Chromium Worker + Next.js 15) driven by real Playwright Chromium | `make test-e2e` | **One sequential scenario with 3 stages passes** (Auth/SSE/Fleet/Suite Builder → Stable & Regression Matrix → signed images, approve refused for a failed shard, reject, approve `v2`, the generated CI step exits 1 on an unreviewed change and 0 after the rollback, an invited user sets a password and is signed out live when disabled, Analytics & JUnit XML) |
 
