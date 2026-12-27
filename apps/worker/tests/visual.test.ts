@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PNG } from 'pngjs';
-import { comparePngBuffers } from '../src/visual.js';
+import { comparePngBuffers, comparisonMasks, visualChangeReason } from '../src/visual.js';
 
 function makeSolidPng(
   width: number,
@@ -97,5 +97,52 @@ describe('SpecWatch Visual Regression Diff Engine v2 (with Dynamic Masking)', ()
     ]);
     expect(caught.diffPixels).toBe(200);
     expect(caught.diffRatioPct).toBe(2);
+  });
+
+  it('reports a page that only became longer or shorter, even when the new part is as white as the rest', () => {
+    const short = makeSolidPng(80, 60, [255, 255, 255, 255]);
+    const long = makeSolidPng(80, 90, [255, 255, 255, 255]);
+    for (const [from, to, reason] of [
+      [short, long, 'Page size changed from 80x60 to 80x90'],
+      [long, short, 'Page size changed from 80x90 to 80x60'],
+    ] as const) {
+      const diff = comparePngBuffers(from, to);
+      expect(diff.diffPixels).toBe(80 * 30);
+      // However generous the limits are: a page of another size is another page.
+      expect(visualChangeReason(diff, { diffThresholdPct: 50, maxDiffPixels: 0 })).toBe(reason);
+    }
+  });
+
+  it('applies whichever limit is reached first and compares before rounding', () => {
+    const base = makeSolidPng(1280, 800, [255, 255, 255, 255]);
+    const changed = (w: number, h: number) =>
+      comparePngBuffers(base, makeSolidPng(1280, 800, [255, 255, 255, 255], [{ x: 100, y: 100, w, h, color: [220, 38, 38, 255] }]));
+    const block = changed(70, 70);
+    expect(block.diffPixels).toBe(4900); // 0.48 % of the page
+    expect(visualChangeReason(block, { diffThresholdPct: 0.5, maxDiffPixels: 0 })).toBe('');
+    expect(visualChangeReason(block, { diffThresholdPct: 0.5 })).toBe(''); // a message from an older control plane
+    expect(visualChangeReason(block, { diffThresholdPct: 0.5, maxDiffPixels: 5 })).toBe('4900 pixels changed, the suite allows 5');
+    expect(visualChangeReason(changed(1, 5), { diffThresholdPct: 0.5, maxDiffPixels: 5 })).toBe('');
+
+    const justOver = changed(43, 120); // 0.5039 %
+    expect(visualChangeReason(justOver, { diffThresholdPct: 0.5 })).toBe('0.5039% of the page changed, the suite allows 0.5%');
+  });
+
+  it('sees a slightly different shade of a whole page', () => {
+    const diff = comparePngBuffers(makeSolidPng(50, 50, [255, 255, 255, 255]), makeSolidPng(50, 50, [249, 250, 251, 255]));
+    expect(diff.diffRatioPct).toBe(100);
+  });
+
+  it('ignores what a resized mask of the baseline leaves behind, but not a removed, missing or moved one', () => {
+    const box = (x: number, y: number, width: number, selector: string) => ({ x, y, width, height: 10, selector });
+    const actual = [box(0, 0, 40, '#date'), box(104, 0, 40, '#centred'), box(200, 0, 10, '.avatar'), box(0, 90, 40, '#ad'), box(0, 210, 40, '#banner')];
+    const baseline = [
+      box(0, 0, 48, '#date'), box(100, 0, 48, '#centred'),
+      box(200, 0, 10, '.avatar'), box(220, 0, 10, '.avatar'), // one of two is gone
+      box(300, 0, 10, '#old'), // no longer masked
+      box(0, 50, 40, '#ad'), // somewhere else
+      box(0, 205, 40, '#banner'), // pushed down, still overlapping its old place
+    ];
+    expect(comparisonMasks(actual, baseline)).toEqual([...actual, baseline[0], baseline[1]]);
   });
 });

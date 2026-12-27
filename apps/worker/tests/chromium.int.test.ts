@@ -108,6 +108,31 @@ describe.skipIf(!RUN_CHROMIUM_INT)(
           return;
         }
 
+        if (u.pathname === '/missing') {
+          res.writeHead(404, { 'Content-Type': 'text/html' }).end('<h1 id="nf">Not found</h1>');
+          return;
+        }
+        if (u.pathname === '/poll') return; // a long poll: never answered
+        if (u.pathname === '/late') {
+          // Content that needs a moment, on a page that never becomes idle.
+          res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><html><body>
+            <b id="price">...</b><script>
+              fetch('/poll').catch(() => {});
+              setTimeout(() => {
+                document.getElementById('price').textContent = '$19.00';
+                document.body.insertAdjacentHTML('beforeend', '<p id="late" data-state="done">Loaded</p>');
+                history.replaceState(null, '', '/late?ready=1');
+              }, 11_000);
+            </script></body></html>`);
+          return;
+        }
+        if (u.pathname === '/date') {
+          const text = u.searchParams.get('text');
+          res.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><html><body style="font:16px sans-serif">
+            <span id="date">${text}</span><p style="font-size:12px">Total: ${u.searchParams.get('price')}</p></body></html>`);
+          return;
+        }
+
         const shift = u.searchParams.get('shift') === 'true';
         const tick = clockTick++;
         res.writeHead(200, { 'Content-Type': 'text/html' });
@@ -276,6 +301,85 @@ describe.skipIf(!RUN_CHROMIUM_INT)(
 
       expect(internalHits).toBe(before); // nothing ever reached the internal server
     }, 90_000);
+
+    it('treats an error page as a failure unless the step asks for it, and does not go on after a failed action', async () => {
+      const run = (steps: JobMessage['steps']) => executePlaywrightShard(browser, storage, 'int-w1', jobFor({ steps }));
+      const started = Date.now();
+      const missing = await run([
+        { action: 'goto', target: `${baseUrl}/missing` },
+        { action: 'click', target: '#buy' },
+        { action: 'screenshot' },
+      ]);
+      expect(missing.status).toBe('failed');
+      expect(missing.errorMessage).toBe('Step 1 (goto): Navigation returned HTTP 404 (2 following steps skipped)');
+      expect(missing.assertions).toHaveLength(1);
+      expect(Date.now() - started).toBeLessThan(8_000); // did not wait for a button that cannot be there
+
+      const wanted = await run([
+        { action: 'goto', target: `${baseUrl}/missing`, expected: '404' },
+        { action: 'assertText', target: '#nf', expected: 'Not found' },
+      ]);
+      expect(wanted.status, wanted.errorMessage).toBe('passed');
+
+      const repaired = await run([{ action: 'goto', target: `${baseUrl}/`, expected: '404' }]);
+      expect(repaired.errorMessage).toContain('HTTP 200, expected 404');
+    }, 60_000);
+
+    it('waits for late content on a page that never goes idle, and tells $9.00 from $19.00 when asked to', async () => {
+      const report = await executePlaywrightShard(
+        browser,
+        storage,
+        'int-w1',
+        jobFor({
+          steps: [
+            { action: 'goto', target: `${baseUrl}/late` },
+            { action: 'assertVisible', target: '#late' },
+            { action: 'assertUrl', expected: 'ready=1' },
+            { action: 'assertAttribute', target: '#late', attribute: 'data-state', expected: 'done', exact: true },
+            { action: 'assertText', target: '#price', expected: '$19.00', exact: true },
+            { action: 'assertText', target: '#price', expected: '9.00' },
+            { action: 'assertText', target: '#price', expected: '9.00', exact: true },
+            { action: 'assertCount', target: '#late', expected: '1' },
+          ],
+        }),
+      );
+      // Only the exact comparison fails, and the check after it still ran.
+      expect(report.assertions.map((a) => a.passed)).toEqual([true, true, true, true, true, true, false, true]);
+      expect(report.errorMessage).toContain('Step 7 assertText failed: expected "9.00", got "$19.00"');
+    }, 60_000);
+
+    it('catches one changed character of small text, but not a masked date that became shorter', async () => {
+      const suiteId = `int-suite-date-${Date.now()}`;
+      const key = `baselines/${suiteId}/case__desktop.png`;
+      const run = (text: string, price: string, extra: Partial<JobMessage> = {}) =>
+        executePlaywrightShard(
+          browser,
+          storage,
+          'int-w1',
+          jobFor({
+            suiteId,
+            steps: [{ action: 'goto', target: `${baseUrl}/date?text=${encodeURIComponent(text)}&price=${price}` }, { action: 'screenshot' }],
+            maskSelectors: ['#date'],
+            maxDiffPixels: 5,
+            ...extra,
+          }),
+        );
+      const first = await run('30 September 2026', '$39.20');
+      await promote(first.actualS3Key, key);
+      const baseline = { baselineS3Key: key, baselineMasks: first.maskedBoxes };
+
+      const shorterDate = await run('1 May 2027', '$39.20', baseline);
+      expect(shorterDate.status, shorterDate.errorMessage).toBe('passed');
+      expect(shorterDate.diffPixels).toBe(0);
+      // Without the baseline's boxes the rest of the old mask is taken for a change.
+      expect((await run('1 May 2027', '$39.20', { baselineS3Key: key })).status).toBe('visual_diff');
+
+      for (const price of ['$39.70', '$38.20', '$39,20']) {
+        const changed = await run('1 May 2027', price, baseline);
+        expect(changed.status, price).toBe('visual_diff');
+        expect(changed.errorMessage, price).toMatch(/^\d+ pixels changed, the suite allows 5$/);
+      }
+    }, 60_000);
 
     it('aborts a hung job when its signal fires instead of holding the slot', async () => {
       const controller = new AbortController();
