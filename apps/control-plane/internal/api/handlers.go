@@ -88,6 +88,14 @@ func NewRouter(s *Server) http.Handler {
 		// HMAC-SHA256 CI webhook trigger
 		r.Post("/webhooks/ci", s.handleCIWebhook)
 
+		// Pipelines, authenticated by a CI token that is limited to one suite
+		r.Group(func(r chi.Router) {
+			r.Use(s.requireCIToken)
+			r.Post("/ci/runs", s.handleCITriggerRun)
+			r.Get("/ci/runs/{id}", s.handleCIRunStatus)
+			r.Get("/ci/runs/{id}/junit.xml", s.handleCIRunJUnit)
+		})
+
 		// Worker-authenticated internal endpoints
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireWorkerToken(s.Cfg.WorkerToken))
@@ -121,7 +129,7 @@ func NewRouter(s *Server) http.Handler {
 			r.Get("/runs/{id}/junit.xml", s.handleRunJUnitXML)
 			r.Get("/workers", s.handleListWorkers)
 
-			// Reviewer+ (trigger/cancel/retry runs, approve/bulk-approve/rollback baselines)
+			// Reviewer+ (trigger/cancel/retry runs, review diffs, roll baselines back)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole(auth.RoleReviewer))
 				r.Post("/suites/{id}/runs", s.handleTriggerRun)
@@ -129,15 +137,19 @@ func NewRouter(s *Server) http.Handler {
 				r.Post("/runs/{id}/retry-failed", s.handleRetryFailedShards)
 				r.Post("/runs/{id}/approve-all-diffs", s.handleApproveAllDiffs)
 				r.Post("/jobs/{id}/approve-baseline", s.handleApproveBaseline)
+				r.Post("/jobs/{id}/reject", s.handleRejectDiff)
 				r.Post("/suites/{id}/baselines/{shardKey}/rollback", s.handleRollbackBaseline)
 			})
 
-			// Admin+ (create/edit suites, test webhooks, read the audit trail)
+			// Admin+ (create/edit suites, test webhooks, manage CI tokens, read the audit trail)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireRole(auth.RoleAdmin))
 				r.Post("/suites", s.handleCreateSuite)
 				r.Patch("/suites/{id}", s.handleUpdateSuite)
 				r.Post("/suites/{id}/webhooks/test", s.handleTestWebhook)
+				r.Get("/suites/{id}/ci-tokens", s.handleListCITokens)
+				r.Post("/suites/{id}/ci-tokens", s.handleCreateCIToken)
+				r.Delete("/suites/{id}/ci-tokens/{tokenId}", s.handleRevokeCIToken)
 				r.Get("/audit-logs", s.handleListAuditLogs)
 			})
 
@@ -186,19 +198,35 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func (s *Server) recordAudit(ctx context.Context, actorEmail, action, targetType, targetID string, meta map[string]any) {
+type dbExecer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func insertAudit(ctx context.Context, db dbExecer, actorEmail, action, targetType, targetID string, meta map[string]any) error {
 	if actorEmail == "" {
 		actorEmail = "system"
 	}
-	metaB, _ := json.Marshal(meta)
-	if len(metaB) == 0 {
-		metaB = []byte(`{}`)
+	if meta == nil {
+		meta = map[string]any{}
 	}
-	_, _ = s.Pool.Exec(ctx, `
+	metaB, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(ctx, `
 		INSERT INTO audit_logs (actor_email, action, target_type, target_id, metadata_json)
 		VALUES ($1, $2, $3, $4, $5::jsonb)`,
 		actorEmail, action, targetType, targetID, string(metaB),
 	)
+	return err
+}
+
+// recordAudit logs an action that has already happened, so a failure can only be reported. Decisions about
+// baselines call insertAudit inside their own transaction instead: they do not happen without a record.
+func (s *Server) recordAudit(ctx context.Context, actorEmail, action, targetType, targetID string, meta map[string]any) {
+	if err := insertAudit(ctx, s.Pool, actorEmail, action, targetType, targetID, meta); err != nil {
+		log.Printf("[specwatch-cp] audit %s on %s %s by %s was not recorded: %v", action, targetType, targetID, actorEmail, err)
+	}
 }
 
 // handleHealth is public and deliberately terse: liveness plus the two flags the login screen needs.

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/caodinhluong/specwatch/control-plane/internal/auth"
 	"github.com/caodinhluong/specwatch/control-plane/internal/queue"
 	"github.com/caodinhluong/specwatch/control-plane/internal/webhook"
 	"github.com/go-chi/chi/v5"
@@ -28,7 +27,7 @@ import (
 //
 // Terminal states never change through the worker endpoints: a replayed /start or /complete is answered with
 // 200 and no write, so redelivered JetStream messages are harmless. Only a reviewer's approval moves
-// visual_diff to passed.
+// visual_diff to passed (baselines.go).
 
 func isTerminalJobStatus(status string) bool {
 	switch status {
@@ -36,20 +35,6 @@ func isTerminalJobStatus(status string) bool {
 		return true
 	}
 	return false
-}
-
-func canonicalBaselineKey(suiteID, shardKey string) string {
-	return fmt.Sprintf("baselines/%s/%s.png", suiteID, shardKey)
-}
-
-func baselineVersionKey(suiteID, shardKey string, version int) string {
-	return fmt.Sprintf("baselines/%s/%s/v%d.png", suiteID, shardKey, version)
-}
-
-// lockBaselineTx serialises every writer of one (suite, shard) baseline: bootstrap, approval and rollback.
-func lockBaselineTx(ctx context.Context, tx pgx.Tx, suiteID, shardKey string) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, suiteID+":"+shardKey)
-	return err
 }
 
 func (s *Server) leaseSec() int {
@@ -128,10 +113,10 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 	// same worker repeating /start after a lost response.
 
 	// Compare against the baseline that is current now, not the one captured when the run was created.
+	// The version is stored with the job: it is what a later approval has to be based on.
 	var baselineKey string
-	err = tx.QueryRow(r.Context(), `
-		SELECT s3_key FROM visual_baselines WHERE suite_id = $1 AND shard_key = $2`, suiteID, shardKey,
-	).Scan(&baselineKey)
+	var baselineVersion *int
+	err = tx.QueryRow(r.Context(), currentBaselineSQL+` AND b.shard_key = $2`, suiteID, shardKey).Scan(&shardKey, &baselineVersion, &baselineKey)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		s.internalError(w, r, err)
 		return
@@ -140,8 +125,8 @@ func (s *Server) handleJobStart(w http.ResponseWriter, r *http.Request) {
 	if _, err = tx.Exec(r.Context(), `
 		UPDATE job_executions
 		SET status = 'running', worker_id = $1, started_at = NOW(),
-		    lease_expires_at = NOW() + make_interval(secs => $2), baseline_s3_key = $3
-		WHERE id = $4`, body.WorkerID, s.leaseSec(), baselineKey, jobID); err != nil {
+		    lease_expires_at = NOW() + make_interval(secs => $2), baseline_s3_key = $3, baseline_version = $4
+		WHERE id = $5`, body.WorkerID, s.leaseSec(), baselineKey, baselineVersion, jobID); err != nil {
 		s.internalError(w, r, err)
 		return
 	}
@@ -372,30 +357,27 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 		req.MaskedBoxes = json.RawMessage(`[]`)
 	}
 
-	tx, err := s.Pool.Begin(r.Context())
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
-
 	var runID, suiteID, shardKey, curStatus string
 	var vpWidth, vpHeight int
-	err = tx.QueryRow(r.Context(), `
-		SELECT run_id, suite_id, shard_key, status, viewport_width, viewport_height
-		FROM job_executions WHERE id = $1 FOR UPDATE`, jobID,
-	).Scan(&runID, &suiteID, &shardKey, &curStatus, &vpWidth, &vpHeight)
+	var hasBaseline bool
+	err := s.Pool.QueryRow(r.Context(), `
+		SELECT run_id, suite_id, shard_key, status, viewport_width, viewport_height,
+		       EXISTS (SELECT 1 FROM visual_baselines b WHERE b.suite_id = j.suite_id AND b.shard_key = j.shard_key)
+		FROM job_executions j WHERE id = $1`, jobID,
+	).Scan(&runID, &suiteID, &shardKey, &curStatus, &vpWidth, &vpHeight, &hasBaseline)
 	if err != nil {
 		// Only a missing row is a 404; a database failure is a 500 so the worker retries instead of dropping
 		// the result.
 		s.writeError(w, r, err, "job not found")
 		return
 	}
-
-	if isTerminalJobStatus(curStatus) {
+	ignore := func(status string) {
 		// Duplicate delivery, a late report after cancellation, or a replay after a reviewer already
 		// approved the diff. Acknowledge it and change nothing.
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true, "status": curStatus, "runId": runID})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ignored": true, "status": status, "runId": runID})
+	}
+	if isTerminalJobStatus(curStatus) {
+		ignore(curStatus)
 		return
 	}
 
@@ -412,15 +394,43 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// First baseline. Only the control plane writes under baselines/, and only from a job whose functional
-	// steps all passed: a screenshot of an error page must never become the reference image.
-	//
+	// steps all passed: a screenshot of an error page must never become the reference image. The image is
+	// stored before the transaction opens, so no row lock is ever held across a storage call.
+	bootstrapKey := ""
+	if req.Status == "passed" && req.ActualS3Key != "" && !hasBaseline {
+		bootstrapKey, err = s.storeBaselineImage(r.Context(), suiteID, req.ActualS3Key)
+		if err != nil {
+			s.internalError(w, r, fmt.Errorf("baseline bootstrap for %s/%s: %w", suiteID, shardKey, err))
+			return
+		}
+	}
+
+	tx, err := s.Pool.Begin(r.Context())
+	if err != nil {
+		s.internalError(w, r, err)
+		return
+	}
+	defer func() { _ = tx.Rollback(r.Context()) }()
+
+	var owner string
+	if err := tx.QueryRow(r.Context(), `SELECT status, worker_id FROM job_executions WHERE id = $1 FOR UPDATE`, jobID).Scan(&curStatus, &owner); err != nil {
+		s.writeError(w, r, err, "job not found")
+		return
+	}
+	// A worker whose lease ran out may still report after another one took the job over. Its result was measured
+	// against the baseline of its own /start, not the one the job row now names, so only the owner's counts.
+	if isTerminalJobStatus(curStatus) || (curStatus == "running" && req.WorkerID != owner) {
+		ignore(curStatus)
+		return
+	}
+
 	// This runs before the job row is written so the row is updated exactly once per transaction. A second
 	// UPDATE of a row this transaction already modified makes PostgreSQL re-run the foreign-key check, which
 	// takes a KEY SHARE lock on the run; concurrent completions of one run then deadlock when each tries to
 	// upgrade to the FOR UPDATE lock the roll-up needs.
-	bootstrapKey := ""
-	if req.Status == "passed" && req.ActualS3Key != "" {
-		bootstrapKey, err = s.bootstrapBaselineTx(r.Context(), tx, suiteID, shardKey, jobID, req.ActualS3Key, req.Width, req.Height)
+	bootstrapped := false
+	if bootstrapKey != "" {
+		bootstrapped, err = bootstrapBaselineTx(r.Context(), tx, suiteID, shardKey, jobID, bootstrapKey, req.Width, req.Height)
 		if err != nil {
 			s.internalError(w, r, fmt.Errorf("baseline bootstrap for %s/%s: %w", suiteID, shardKey, err))
 			return
@@ -447,16 +457,17 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 		    worker_id = CASE WHEN $16 <> '' THEN $16 ELSE worker_id END,
 		    image_width = $17,
 		    image_height = $18,
-		    baseline_s3_key = CASE WHEN $19 <> '' THEN $19 ELSE baseline_s3_key END,
+		    baseline_s3_key = CASE WHEN $19 THEN $20 ELSE baseline_s3_key END,
+		    baseline_version = CASE WHEN $19 THEN 1 ELSE baseline_version END,
 		    lease_expires_at = NULL,
 		    finished_at = NOW()
-		WHERE id = $20`,
+		WHERE id = $21`,
 		req.Status, req.DurationMs, req.AttemptCount, req.IsFlaky,
 		string(req.Assertions), string(req.ConsoleErrors), string(req.NetworkErrors),
 		string(req.Metrics), string(req.MaskedBoxes),
 		req.ActualS3Key, req.DiffS3Key,
 		req.DiffPixels, req.TotalPixels, req.DiffRatioPct, req.ErrorMessage, req.WorkerID,
-		req.Width, req.Height, bootstrapKey, jobID,
+		req.Width, req.Height, bootstrapped, bootstrapKey, jobID,
 	)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -478,409 +489,7 @@ func (s *Server) handleJobComplete(w http.ResponseWriter, r *http.Request) {
 		"ok":                   true,
 		"runId":                runID,
 		"runStatus":            rollup.Status,
-		"baselineBootstrapped": bootstrapKey != "",
-	})
-}
-
-// bootstrapBaselineTx creates baseline v1 from a passed job when the shard has none. The advisory lock makes
-// two first runs finishing together agree on a single v1; a failed copy aborts the transaction, so the
-// database never records a version whose object is missing.
-//
-// It returns the canonical key when it created the baseline and "" when one already existed.
-func (s *Server) bootstrapBaselineTx(ctx context.Context, tx pgx.Tx, suiteID, shardKey, jobID, actualKey string, width, height int) (string, error) {
-	if err := lockBaselineTx(ctx, tx, suiteID, shardKey); err != nil {
-		return "", err
-	}
-	var exists bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM visual_baselines WHERE suite_id = $1 AND shard_key = $2)`,
-		suiteID, shardKey,
-	).Scan(&exists); err != nil {
-		return "", err
-	}
-	if exists {
-		return "", nil
-	}
-
-	canonicalKey := canonicalBaselineKey(suiteID, shardKey)
-	versionKey := baselineVersionKey(suiteID, shardKey, 1)
-	if err := s.Store.Copy(ctx, actualKey, versionKey); err != nil {
-		return "", fmt.Errorf("copy %s -> %s: %w", actualKey, versionKey, err)
-	}
-	if err := s.Store.Copy(ctx, actualKey, canonicalKey); err != nil {
-		return "", fmt.Errorf("copy %s -> %s: %w", actualKey, canonicalKey, err)
-	}
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO visual_baselines (suite_id, shard_key, s3_key, width, height, current_version, approved_from_job_id, updated_at)
-		VALUES ($1, $2, $3, $4, $5, 1, $6, NOW())`,
-		suiteID, shardKey, canonicalKey, width, height, jobID,
-	); err != nil {
-		return "", err
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO baseline_versions (suite_id, shard_key, version_num, s3_key, width, height, approved_by, approved_from_job_id, note)
-		VALUES ($1, $2, 1, $3, $4, $5, 'auto-bootstrap', $6, 'Initial baseline bootstrap')
-		ON CONFLICT (suite_id, shard_key, version_num)
-		DO UPDATE SET s3_key = EXCLUDED.s3_key, width = EXCLUDED.width, height = EXCLUDED.height,
-		              approved_from_job_id = EXCLUDED.approved_from_job_id`,
-		suiteID, shardKey, versionKey, width, height, jobID,
-	); err != nil {
-		return "", err
-	}
-	return canonicalKey, nil
-}
-
-// promoteJobBaselineTx atomically promotes actualS3Key -> canonical baseline + archived vN in baseline_versions.
-// Uses pg_advisory_xact_lock on (suiteId:shardKey) so concurrent baseline approvals produce strictly monotonic versions.
-func (s *Server) promoteJobBaselineTx(
-	ctx context.Context,
-	tx pgx.Tx,
-	jobID, actorEmail, note string,
-) (suiteID, runID, shardKey, canonicalKey string, nextVersion int, err error) {
-	var actualKey, status string
-	var width, height, imgWidth, imgHeight int
-	err = tx.QueryRow(ctx, `
-		SELECT run_id, suite_id, shard_key, actual_s3_key, status,
-		       viewport_width, viewport_height, image_width, image_height
-		FROM job_executions WHERE id = $1 FOR UPDATE`, jobID,
-	).Scan(&runID, &suiteID, &shardKey, &actualKey, &status, &width, &height, &imgWidth, &imgHeight)
-	if err != nil {
-		return "", "", "", "", 0, err
-	}
-	// Only a finished job whose functional steps passed can become the reference image. A failed job's
-	// screenshot shows a broken page; a running job has no final screenshot yet.
-	if status != "visual_diff" && status != "passed" {
-		return "", "", "", "", 0, conflict("a %s job cannot be approved as a baseline", status)
-	}
-	if actualKey == "" {
-		return "", "", "", "", 0, badRequest("job has no actual screenshot to promote")
-	}
-	if imgWidth > 0 && imgHeight > 0 {
-		width, height = imgWidth, imgHeight
-	}
-
-	// Serialize version increment per (suiteId, shardKey)
-	if err = lockBaselineTx(ctx, tx, suiteID, shardKey); err != nil {
-		return "", "", "", "", 0, err
-	}
-
-	var maxVer int
-	if err = tx.QueryRow(ctx, `
-		SELECT COALESCE(MAX(version_num), 0)::int FROM baseline_versions
-		WHERE suite_id = $1 AND shard_key = $2`, suiteID, shardKey,
-	).Scan(&maxVer); err != nil {
-		return "", "", "", "", 0, err
-	}
-	nextVersion = maxVer + 1
-
-	canonicalKey = canonicalBaselineKey(suiteID, shardKey)
-	versionKey := baselineVersionKey(suiteID, shardKey, nextVersion)
-
-	// Archive first: if the second copy fails the canonical image is still the previous, consistent one.
-	if err = s.Store.Copy(ctx, actualKey, versionKey); err != nil {
-		return "", "", "", "", 0, fmt.Errorf("S3 copy version archive failed: %w", err)
-	}
-	if err = s.Store.Copy(ctx, actualKey, canonicalKey); err != nil {
-		return "", "", "", "", 0, fmt.Errorf("S3 copy canonical failed: %w", err)
-	}
-
-	_, err = tx.Exec(ctx, `
-		INSERT INTO visual_baselines (suite_id, shard_key, s3_key, width, height, current_version, approved_from_job_id, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
-		ON CONFLICT (suite_id, shard_key)
-		DO UPDATE SET s3_key = EXCLUDED.s3_key, width = EXCLUDED.width, height = EXCLUDED.height,
-		              current_version = EXCLUDED.current_version, approved_from_job_id = EXCLUDED.approved_from_job_id, updated_at = NOW()`,
-		suiteID, shardKey, canonicalKey, width, height, nextVersion, jobID,
-	)
-	if err != nil {
-		return "", "", "", "", 0, err
-	}
-
-	_, err = tx.Exec(ctx, `
-		INSERT INTO baseline_versions (suite_id, shard_key, version_num, s3_key, width, height, approved_by, approved_from_job_id, note)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		suiteID, shardKey, nextVersion, versionKey, width, height, actorEmail, jobID, note,
-	)
-	if err != nil {
-		return "", "", "", "", 0, err
-	}
-
-	_, err = tx.Exec(ctx, `
-		UPDATE job_executions
-		SET baseline_s3_key = $1,
-		    status = CASE WHEN status = 'visual_diff' THEN 'passed' ELSE status END,
-		    diff_ratio_pct = CASE WHEN status = 'visual_diff' THEN 0 ELSE diff_ratio_pct END
-		WHERE id = $2`,
-		canonicalKey, jobID,
-	)
-	if err != nil {
-		return "", "", "", "", 0, err
-	}
-
-	return suiteID, runID, shardKey, canonicalKey, nextVersion, nil
-}
-
-func (s *Server) handleApproveBaseline(w http.ResponseWriter, r *http.Request) {
-	jobID := chi.URLParam(r, "id")
-	if _, err := uuid.Parse(jobID); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid job id"})
-		return
-	}
-	var body struct {
-		Note string `json:"note"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	u := auth.UserFromContext(r.Context())
-
-	tx, err := s.Pool.Begin(r.Context())
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
-
-	suiteID, runID, shardKey, canonicalKey, versionNum, err := s.promoteJobBaselineTx(r.Context(), tx, jobID, u.Email, body.Note)
-	if err != nil {
-		s.writeError(w, r, err, "job not found")
-		return
-	}
-
-	if _, err := s.recomputeRunRollupTx(r.Context(), tx, runID); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	if err := tx.Commit(r.Context()); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-
-	s.recordAudit(r.Context(), u.Email, "baseline.approved", "baseline", shardKey, map[string]any{"suiteId": suiteID, "version": versionNum, "jobId": jobID})
-	s.Broker.PublishEvent(queue.LiveEvent{Type: "baseline.updated", RunID: runID, SuiteID: suiteID, JobID: jobID, Data: map[string]any{"shardKey": shardKey, "version": versionNum}})
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"approved":      true,
-		"baselineS3Key": canonicalKey,
-		"version":       versionNum,
-		"jobId":         jobID,
-		"runId":         runID,
-	})
-}
-
-func (s *Server) handleApproveAllDiffs(w http.ResponseWriter, r *http.Request) {
-	runID := chi.URLParam(r, "id")
-	if _, err := uuid.Parse(runID); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid run id"})
-		return
-	}
-	u := auth.UserFromContext(r.Context())
-
-	rows, err := s.Pool.Query(r.Context(), `
-		SELECT id FROM job_executions
-		WHERE run_id = $1 AND status = 'visual_diff' AND actual_s3_key <> ''
-		ORDER BY id ASC`, runID)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	var jobIDs []string
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			jobIDs = append(jobIDs, id)
-		}
-	}
-	rows.Close()
-	if len(jobIDs) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"approvedCount": 0, "runId": runID})
-		return
-	}
-
-	tx, err := s.Pool.Begin(r.Context())
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
-
-	var suiteID string
-	for _, jid := range jobIDs {
-		sid, _, _, _, _, err := s.promoteJobBaselineTx(r.Context(), tx, jid, u.Email, "Bulk approved from run")
-		if err != nil {
-			s.writeError(w, r, err, "job not found")
-			return
-		}
-		suiteID = sid
-	}
-
-	rollup, err := s.recomputeRunRollupTx(r.Context(), tx, runID)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	if err := tx.Commit(r.Context()); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-
-	s.recordAudit(r.Context(), u.Email, "baseline.bulk_approved", "run", runID, map[string]any{"count": len(jobIDs)})
-	s.Broker.PublishEvent(queue.LiveEvent{Type: "baseline.updated", RunID: runID, SuiteID: suiteID, Data: map[string]any{"approvedCount": len(jobIDs), "runStatus": rollup.Status}})
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"approvedCount": len(jobIDs),
-		"runId":         runID,
-		"runStatus":     rollup.Status,
-	})
-}
-
-func (s *Server) handleListBaselines(w http.ResponseWriter, r *http.Request) {
-	suiteID := chi.URLParam(r, "id")
-	if _, err := uuid.Parse(suiteID); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid suite id"})
-		return
-	}
-
-	type versionDTO struct {
-		ID         string    `json:"id"`
-		VersionNum int       `json:"versionNum"`
-		S3Key      string    `json:"s3Key"`
-		URL        string    `json:"url"`
-		ApprovedBy string    `json:"approvedBy"`
-		Note       string    `json:"note"`
-		CreatedAt  time.Time `json:"createdAt"`
-	}
-	type baselineDTO struct {
-		ShardKey       string       `json:"shardKey"`
-		S3Key          string       `json:"s3Key"`
-		URL            string       `json:"url"`
-		Width          int          `json:"width"`
-		Height         int          `json:"height"`
-		CurrentVersion int          `json:"currentVersion"`
-		UpdatedAt      time.Time    `json:"updatedAt"`
-		Versions       []versionDTO `json:"versions"`
-	}
-	now := time.Now()
-
-	bRows, err := s.Pool.Query(r.Context(), `
-		SELECT shard_key, s3_key, width, height, current_version, updated_at
-		FROM visual_baselines WHERE suite_id = $1 ORDER BY shard_key ASC`, suiteID)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	defer bRows.Close()
-
-	baselines := make([]baselineDTO, 0)
-	byKey := map[string]int{}
-	for bRows.Next() {
-		var b baselineDTO
-		if bRows.Scan(&b.ShardKey, &b.S3Key, &b.Width, &b.Height, &b.CurrentVersion, &b.UpdatedAt) == nil {
-			// The canonical key is overwritten on approve/rollback; the version number keeps the URL (and
-			// therefore the browser cache entry) distinct for each image.
-			b.URL = s.signArtifactURL(b.S3Key, now)
-			if b.URL != "" {
-				b.URL += fmt.Sprintf("&v=%d-%d", b.CurrentVersion, b.UpdatedAt.Unix())
-			}
-			b.Versions = []versionDTO{}
-			byKey[b.ShardKey] = len(baselines)
-			baselines = append(baselines, b)
-		}
-	}
-
-	vRows, err := s.Pool.Query(r.Context(), `
-		SELECT id, shard_key, version_num, s3_key, approved_by, note, created_at
-		FROM baseline_versions WHERE suite_id = $1 ORDER BY version_num DESC`, suiteID)
-	if err == nil {
-		defer vRows.Close()
-		for vRows.Next() {
-			var v versionDTO
-			var sk string
-			if vRows.Scan(&v.ID, &sk, &v.VersionNum, &v.S3Key, &v.ApprovedBy, &v.Note, &v.CreatedAt) == nil {
-				v.URL = s.signArtifactURL(v.S3Key, now)
-				if idx, ok := byKey[sk]; ok {
-					baselines[idx].Versions = append(baselines[idx].Versions, v)
-				}
-			}
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"baselines": baselines})
-}
-
-func (s *Server) handleRollbackBaseline(w http.ResponseWriter, r *http.Request) {
-	suiteID := chi.URLParam(r, "id")
-	shardKey := chi.URLParam(r, "shardKey")
-	if _, err := uuid.Parse(suiteID); err != nil || shardKey == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid suiteId or shardKey"})
-		return
-	}
-	var body struct {
-		VersionNum int `json:"versionNum"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.VersionNum <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "positive versionNum required"})
-		return
-	}
-	u := auth.UserFromContext(r.Context())
-
-	tx, err := s.Pool.Begin(r.Context())
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	defer func() { _ = tx.Rollback(r.Context()) }()
-
-	// Same lock as approval and bootstrap, so a rollback cannot interleave with a promotion of the same shard.
-	if err := lockBaselineTx(r.Context(), tx, suiteID, shardKey); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-
-	var versionS3Key string
-	var width, height int
-	err = tx.QueryRow(r.Context(), `
-		SELECT s3_key, width, height FROM baseline_versions
-		WHERE suite_id = $1 AND shard_key = $2 AND version_num = $3`,
-		suiteID, shardKey, body.VersionNum,
-	).Scan(&versionS3Key, &width, &height)
-	if err != nil {
-		s.writeError(w, r, err, "baseline version not found")
-		return
-	}
-
-	canonicalKey := canonicalBaselineKey(suiteID, shardKey)
-	if err := s.Store.Copy(r.Context(), versionS3Key, canonicalKey); err != nil {
-		s.internalError(w, r, fmt.Errorf("S3 rollback copy %s -> %s: %w", versionS3Key, canonicalKey, err))
-		return
-	}
-
-	tag, err := tx.Exec(r.Context(), `
-		UPDATE visual_baselines
-		SET s3_key = $1, width = $2, height = $3, current_version = $4, updated_at = NOW()
-		WHERE suite_id = $5 AND shard_key = $6`,
-		canonicalKey, width, height, body.VersionNum, suiteID, shardKey,
-	)
-	if err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-	if tag.RowsAffected() == 0 {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "baseline not found"})
-		return
-	}
-	if err := tx.Commit(r.Context()); err != nil {
-		s.internalError(w, r, err)
-		return
-	}
-
-	s.recordAudit(r.Context(), u.Email, "baseline.rollback", "baseline", shardKey, map[string]any{"suiteId": suiteID, "rolledBackToVersion": body.VersionNum})
-	s.Broker.PublishEvent(queue.LiveEvent{Type: "baseline.updated", SuiteID: suiteID, Data: map[string]any{"shardKey": shardKey, "rolledBackTo": body.VersionNum}})
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"rolledBack":     true,
-		"shardKey":       shardKey,
-		"currentVersion": body.VersionNum,
-		"baselineS3Key":  canonicalKey,
+		"baselineBootstrapped": bootstrapped,
 	})
 }
 

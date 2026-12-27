@@ -1,8 +1,10 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 
@@ -28,6 +30,14 @@ func conflict(format string, args ...any) error {
 
 func forbidden(format string, args ...any) error {
 	return &userError{status: http.StatusForbidden, msg: fmt.Sprintf(format, args...)}
+}
+
+// decodeOptionalJSON treats an empty body as "all defaults"; a malformed one is an error, not a silent default.
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return badRequest("invalid JSON payload")
+	}
+	return nil
 }
 
 // internalError logs the real cause and answers with a generic message plus the request id, so database and

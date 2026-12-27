@@ -376,12 +376,21 @@ func TestIntegrationFullPipelineBaselinesRollbackSSEWebhookAndJUnit(t *testing.T
 		t.Fatalf("expected 2 shards, got %d", len(detail1.Jobs))
 	}
 
+	// The image behind the version in force, read the way a worker gets it: pointer, version row, object.
+	baselineImage := func(shardKey string) []byte {
+		t.Helper()
+		data, _, err := env.srv.Store.GetBytes(ctx, env.currentBaselineKey(t, suiteID, shardKey))
+		if err != nil {
+			t.Fatalf("read current baseline of %s: %v", shardKey, err)
+		}
+		return data
+	}
+
 	v1Bytes := []byte("PNG_V1_CANONICAL_BYTES")
 	for _, j := range detail1.Jobs {
-		baseKey := fmt.Sprintf("baselines/%s/%s.png", suiteID, j.ShardKey)
 		actKey := fmt.Sprintf("runs/%s/%s/actual.png", run1.RunID, j.ShardKey)
-		// Only the run artifact is uploaded (that is all a worker may write). The canonical baseline and its
-		// v1 archive must be created by the control plane when the job passes.
+		// Only the run artifact is uploaded (that is all a worker may write). Baseline v1 must be created by the
+		// control plane when the job passes.
 		_ = env.srv.Store.PutBytes(ctx, actKey, v1Bytes, "image/png")
 
 		cResp, _ := env.doJSON(t, http.MethodPost, "/v1/internal/jobs/"+j.ID+"/complete", "", env.srv.Cfg.WorkerToken, map[string]any{
@@ -397,13 +406,8 @@ func TestIntegrationFullPipelineBaselinesRollbackSSEWebhookAndJUnit(t *testing.T
 		if cResp.StatusCode != 200 {
 			t.Fatalf("complete job failed: %d", cResp.StatusCode)
 		}
-		gotBase, _, err := env.srv.Store.GetBytes(ctx, baseKey)
-		if err != nil || !bytes.Equal(gotBase, v1Bytes) {
-			t.Fatalf("control plane did not bootstrap canonical baseline %s: err=%v", baseKey, err)
-		}
-		gotV1, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s/v1.png", suiteID, j.ShardKey))
-		if err != nil || !bytes.Equal(gotV1, v1Bytes) {
-			t.Fatalf("control plane did not archive v1 for %s: err=%v", j.ShardKey, err)
+		if got := baselineImage(j.ShardKey); !bytes.Equal(got, v1Bytes) {
+			t.Fatalf("baseline of %s after bootstrap is %q", j.ShardKey, got)
 		}
 	}
 
@@ -477,29 +481,26 @@ func TestIntegrationFullPipelineBaselinesRollbackSSEWebhookAndJUnit(t *testing.T
 		t.Fatalf("expected Slack Block Kit format, got %s", whBody0)
 	}
 
-	// Bulk Approve All Diffs -> creates baseline v2 in MinIO!
+	// Bulk Approve All Diffs -> creates baseline v2
 	baResp, baRaw := env.doJSON(t, http.MethodPost, "/v1/runs/"+run2.RunID+"/approve-all-diffs", env.revTok, "", nil)
 	if baResp.StatusCode != 200 || !strings.Contains(string(baRaw), `"approvedCount":1`) {
 		t.Fatalf("approve-all-diffs unexpected: %d %s", baResp.StatusCode, string(baRaw))
 	}
 
-	// Verify canonical S3 baseline now holds v2Bytes
 	shard0 := detail2.Jobs[0].ShardKey
-	gotV2, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s.png", suiteID, shard0))
-	if err != nil || !bytes.Equal(gotV2, v2Bytes) {
-		t.Fatalf("expected canonical baseline to equal v2Bytes, got %q err=%v", string(gotV2), err)
+	if got := baselineImage(shard0); !bytes.Equal(got, v2Bytes) {
+		t.Fatalf("expected the baseline to be v2Bytes after approval, got %q", got)
 	}
 
-	// Rollback canonical baseline to v1 -> verify S3 bytes match v1Bytes!
+	// Rollback to v1 -> the shard is compared with the v1 image again.
 	rbResp, rbRaw := env.doJSON(t, http.MethodPost, "/v1/suites/"+suiteID+"/baselines/"+shard0+"/rollback", env.revTok, "", map[string]int{
 		"versionNum": 1,
 	})
 	if rbResp.StatusCode != 200 {
 		t.Fatalf("rollback failed: %d %s", rbResp.StatusCode, string(rbRaw))
 	}
-	gotV1, _, err := env.srv.Store.GetBytes(ctx, fmt.Sprintf("baselines/%s/%s.png", suiteID, shard0))
-	if err != nil || !bytes.Equal(gotV1, v1Bytes) {
-		t.Fatalf("expected canonical baseline after rollback to equal v1Bytes, got %q err=%v", string(gotV1), err)
+	if got := baselineImage(shard0); !bytes.Equal(got, v1Bytes) {
+		t.Fatalf("expected the baseline to be v1Bytes after rollback, got %q", got)
 	}
 
 	// Retry Failed Shards Only -> should queue ONLY the 1 remaining failed shard!
@@ -656,11 +657,12 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 		t.Fatalf("unexpected stress rollup: %+v", finalRun.Run)
 	}
 
-	// 2. Fire 10 concurrent baseline approvals on the SAME shard. The shard already has v1 (bootstrapped by the
-	// control plane when its job passed), so the approvals must produce exactly v2..v11 with zero errors.
-	targetJob := detail.Jobs[0]
+	// 2. Fire 10 concurrent approvals of the SAME visual_diff job. One decision is taken: exactly one creates a
+	// baseline version, the other nine are told the job has already been decided.
+	targetJob := detail.Jobs[20]
 	var awg sync.WaitGroup
 	aErrs := make(chan error, 10)
+	codes := make(chan int, 10)
 	for i := 0; i < 10; i++ {
 		awg.Add(1)
 		go func(idx int) {
@@ -676,7 +678,8 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 			}
 			rawB, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode != 200 {
+			codes <- resp.StatusCode
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict {
 				aErrs <- fmt.Errorf("approve %d returned %d: %s", idx, resp.StatusCode, string(rawB))
 			}
 		}(i)
@@ -685,6 +688,16 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 	close(aErrs)
 	for e := range aErrs {
 		t.Fatalf("concurrent baseline approve error: %v", e)
+	}
+
+	approvals := 0
+	for i := 0; i < 10; i++ {
+		if <-codes == http.StatusOK {
+			approvals++
+		}
+	}
+	if approvals != 1 {
+		t.Fatalf("expected exactly 1 of 10 concurrent approvals to succeed, got %d", approvals)
 	}
 
 	var verCount, maxVer, curVer int
@@ -697,14 +710,15 @@ func TestStress24ParallelShardsAnd10ConcurrentBaselineApprovals(t *testing.T) {
 		SELECT current_version FROM visual_baselines WHERE suite_id = $1 AND shard_key = $2`,
 		suiteID, targetJob.ShardKey,
 	).Scan(&curVer)
-	if verCount != 11 || maxVer != 11 || curVer != 11 {
-		t.Fatalf("expected 11 gapless baseline versions (bootstrap v1 + 10 approvals), got count=%d max=%d current=%d", verCount, maxVer, curVer)
+	if verCount != 1 || maxVer != 1 || curVer != 1 {
+		t.Fatalf("expected one baseline version from one decision, got count=%d max=%d current=%d", verCount, maxVer, curVer)
 	}
 
-	// All 20 passed shards were bootstrapped concurrently: one baseline row each, none for the 4 visual_diff shards.
+	// All 20 passed shards were bootstrapped concurrently, and of the 4 visual_diff shards only the approved one
+	// has a baseline.
 	var baselineRows int
 	_ = env.srv.Pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM visual_baselines WHERE suite_id = $1`, suiteID).Scan(&baselineRows)
-	if baselineRows != 20 {
-		t.Fatalf("expected 20 bootstrapped baselines (one per passed shard), got %d", baselineRows)
+	if baselineRows != 21 {
+		t.Fatalf("expected 20 bootstrapped baselines and 1 approved one, got %d", baselineRows)
 	}
 }

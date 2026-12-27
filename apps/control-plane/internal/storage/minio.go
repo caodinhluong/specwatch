@@ -72,13 +72,6 @@ func (s *Store) GetBytes(ctx context.Context, key string) ([]byte, string, error
 	return b, ct, nil
 }
 
-func (s *Store) Copy(ctx context.Context, srcKey, dstKey string) error {
-	src := minio.CopySrcOptions{Bucket: s.Bucket, Object: srcKey}
-	dst := minio.CopyDestOptions{Bucket: s.Bucket, Object: dstKey}
-	_, err := s.Client.CopyObject(ctx, dst, src)
-	return err
-}
-
 // IsNotFound reports whether err means the object (or bucket) does not exist, as opposed to an outage.
 func IsNotFound(err error) bool {
 	if err == nil {

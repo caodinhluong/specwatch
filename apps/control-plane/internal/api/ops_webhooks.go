@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -214,6 +215,11 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
 }
 
+// ciWebhookMaxAge bounds how long a captured request stays usable.
+const ciWebhookMaxAge = 5 * time.Minute
+
+// handleCIWebhook starts a run for callers that hold the deployment-wide HMAC secret. The signature covers
+// "<X-SpecWatch-Timestamp>.<body>".
 func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
@@ -223,9 +229,15 @@ func (s *Server) handleCIWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// VerifyHMACSignature is false for an empty secret, so an unconfigured secret rejects every request
 	// instead of accepting unsigned ones.
+	ts := r.Header.Get("X-SpecWatch-Timestamp")
 	sig := r.Header.Get("X-SpecWatch-Signature-256")
-	if !matrix.VerifyHMACSignature(bodyBytes, sig, s.Cfg.WebhookHMACSecret) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid HMAC signature"})
+	if !matrix.VerifyHMACSignature([]byte(ts+"."+string(bodyBytes)), sig, s.Cfg.WebhookHMACSecret) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid HMAC signature; it must cover \"<X-SpecWatch-Timestamp>.<body>\""})
+		return
+	}
+	sentAt, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil || time.Since(time.Unix(sentAt, 0)).Abs() > ciWebhookMaxAge {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "X-SpecWatch-Timestamp must be the current Unix time in seconds"})
 		return
 	}
 
