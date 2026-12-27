@@ -32,6 +32,10 @@ Trong "5 vấn đề lớn nhất" bên dưới, vấn đề 1, 2, 3 và 5 đã 
 
 Đã xong phần giám sát của R2-07: log JSON có mã yêu cầu, số đo Prometheus, tách `/healthz` và `/readyz`, lint trong CI. Chi tiết: [08-ket-qua-giam-sat.md](08-ket-qua-giam-sat.md).
 
+## Cập nhật độ chính xác so ảnh (2026-12-27)
+
+Đã xử lý các trường hợp thay đổi thật bị bỏ sót khi so ảnh, siết ngữ nghĩa các bước và sửa lỗi im lặng trên giao diện. Chi tiết: [09-ket-qua-so-anh.md](09-ket-qua-so-anh.md).
+
 ## Dự án giải bài toán gì
 
 SpecWatch là hệ thống chạy kiểm thử hồi quy giao diện (visual regression) kết hợp kiểm thử chức năng E2E theo dữ liệu, dành cho nhóm QA/frontend. Người dùng khai báo một *suite* (danh sách bước Playwright dạng DSL + bảng dữ liệu + danh sách viewport); control plane viết bằng Go nhân chéo `dòng dữ liệu × viewport` thành các *shard*, đẩy vào NATS JetStream; worker Node.js mở Chromium, chạy các bước, chụp ảnh toàn trang, so với ảnh gốc (baseline) trên MinIO bằng `pixelmatch`, rồi báo kết quả về. Người duyệt xem ảnh lệch trên bảng điều khiển Next.js và duyệt ảnh mới thành baseline (có đánh số phiên bản và hoàn tác).
@@ -76,3 +80,4 @@ Dự án là bản demo portfolio chạy được luồng chính, **chưa an to�
 | [06-ket-qua-nang-cap-dot-2.md](06-ket-qua-nang-cap-dot-2.md) | Kết quả Đợt 2, phần nền: migration, baseline bất biến, vòng duyệt, cổng CI |
 | [07-ket-qua-tai-khoan-va-phien.md](07-ket-qua-tai-khoan-va-phien.md) | Kết quả phần tài khoản, phiên đăng nhập, giới hạn tần suất |
 | [08-ket-qua-giam-sat.md](08-ket-qua-giam-sat.md) | Kết quả phần giám sát: log, số đo, kiểm tra sẵn sàng, lint |
+| [09-ket-qua-so-anh.md](09-ket-qua-so-anh.md) | Kết quả nâng cấp độ chính xác khi so ảnh |

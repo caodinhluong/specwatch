@@ -102,6 +102,9 @@ func BuildXML(run RunSummary, jobs []JobResult) ([]byte, error) {
 			// "Nobody has looked yet" and "somebody looked and said no" call for different reactions.
 			kind := "VisualDiffUnreviewed"
 			msg := fmt.Sprintf("Visual change awaiting review: %.2f%% pixels changed", j.DiffRatioPct)
+			if j.ErrorMessage != "" {
+				msg = "Visual change awaiting review: " + j.ErrorMessage
+			}
 			if j.RejectedBy != "" {
 				kind = "VisualDiffRejected"
 				msg = fmt.Sprintf("Visual change rejected by %s: %s", j.RejectedBy, j.RejectionNote)

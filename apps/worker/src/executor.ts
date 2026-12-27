@@ -3,7 +3,14 @@ import { PNG } from 'pngjs';
 import { assertNavigableUrl, EGRESS_BLOCK_HEADER } from './egress.js';
 import { log } from './log.js';
 import { isObjectNotFound, type ArtifactStorage } from './s3.js';
-import { comparePngBuffers, MASK_COLOR_HEX, type MaskBox } from './visual.js';
+import {
+  COLOR_TOLERANCE,
+  comparePngBuffers,
+  comparisonMasks,
+  MASK_COLOR_HEX,
+  visualChangeReason,
+  type MaskBox,
+} from './visual.js';
 
 /** Thrown when the job's deadline passed or the control plane said to stop; the job is not reported. */
 export class JobAbortedError extends Error {
@@ -25,6 +32,8 @@ export interface StepDef {
   value?: string;
   expected?: string;
   attribute?: string;
+  /** Text, URL and attribute assertions: equal instead of contains. */
+  exact?: boolean;
 }
 
 export interface JobMessage {
@@ -45,7 +54,11 @@ export interface JobMessage {
    * decides whether that screenshot becomes the first baseline.
    */
   baselineS3Key: string;
+  /** Regions that were masked when the baseline was captured, also from /start. */
+  baselineMasks?: MaskBox[];
   diffThresholdPct: number;
+  /** Absolute limit next to the percentage; 0 or absent means there is none. */
+  maxDiffPixels?: number;
 }
 
 export interface AssertionRecord {
@@ -89,14 +102,17 @@ export interface JobExecutionReport {
   height: number;
 }
 
+function matches(step: StepDef, actual: string, expected: string): boolean {
+  return step.exact ? actual === expected : actual.includes(expected);
+}
+
 async function runSingleAttempt(
   browser: Browser,
   storage: ArtifactStorage,
   workerId: string,
   job: JobMessage,
   signal?: AbortSignal,
-): Promise<Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'>> {
-  const started = Date.now();
+): Promise<Omit<JobExecutionReport, 'attemptCount' | 'isFlaky' | 'durationMs'>> {
   const assertions: AssertionRecord[] = [];
   const consoleErrors: Array<{ type: string; text: string }> = [];
   const networkErrors: Array<{ url: string; status: number }> = [];
@@ -187,6 +203,17 @@ async function runSingleAttempt(
     return { boxes, locators };
   };
 
+  /** Reads a value until it is the right one: a page is allowed to need a moment. Resolves to the last value. */
+  const settle = async <T>(read: () => Promise<T>, right: (value: T) => boolean): Promise<[T, boolean]> => {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const value = await read();
+      if (right(value)) return [value, true];
+      if (Date.now() >= deadline) return [value, false];
+      await page.waitForTimeout(100);
+    }
+  };
+
   const capture = async (): Promise<Buffer> => {
     const masks = await collectMasks();
     maskedBoxes = masks.boxes;
@@ -215,14 +242,20 @@ async function runSingleAttempt(
         switch (step.action) {
           case 'goto': {
             assertNavigableUrl(target);
-            const resp = await page.goto(target, { waitUntil: 'networkidle', timeout: 20_000 });
+            const resp = await page.goto(target, { waitUntil: 'load', timeout: 20_000 });
             if (resp && resp.headers()[EGRESS_BLOCK_HEADER] === 'blocked') {
               const why = (await resp.text().catch(() => '')).slice(0, 300);
               throw new Error(why || 'Navigation blocked by SpecWatch egress policy');
             }
-            if (resp && resp.status() >= 500) {
-              throw new Error(`Navigation returned HTTP ${resp.status()}`);
+            // Testing an error page is legitimate, but it has to be said: a login or "not found" page must
+            // never quietly become the picture everything is compared with.
+            const wanted = /^\s*\d{3}\s*$/.test(step.expected || '') ? Number(step.expected) : 0;
+            const got = resp?.status() ?? 0;
+            if (wanted ? got !== wanted : got >= 400) {
+              throw new Error(`Navigation returned HTTP ${got}${wanted ? `, expected ${wanted}` : ''}`);
             }
+            // Content loaded by scripts. A page that keeps a connection open never goes idle; that is no error.
+            await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -322,8 +355,13 @@ async function runSingleAttempt(
             break;
           }
           case 'assertVisible': {
-            const visible = await page.locator(target).first().isVisible();
-            if (!visible) throw new Error(`Expected element ${target} to be visible`);
+            await page
+              .locator(target)
+              .first()
+              .waitFor({ state: 'visible', timeout: 10_000 })
+              .catch(() => {
+                throw new Error(`Expected element ${target} to be visible`);
+              });
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -334,9 +372,11 @@ async function runSingleAttempt(
             break;
           }
           case 'assertText': {
-            const raw = (await page.locator(target).first().innerText({ timeout: 10_000 })).trim();
             const expected = (step.expected || '').trim();
-            const ok = raw.includes(expected);
+            const [raw, ok] = await settle(
+              async () => (await page.locator(target).first().innerText({ timeout: 10_000 })).trim(),
+              (text) => matches(step, text, expected),
+            );
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -355,9 +395,8 @@ async function runSingleAttempt(
             break;
           }
           case 'assertUrl': {
-            const actualUrl = page.url();
             const expected = (step.expected || '').trim();
-            const ok = actualUrl.includes(expected);
+            const [actualUrl, ok] = await settle(async () => page.url(), (url) => matches(step, url, expected));
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -366,7 +405,7 @@ async function runSingleAttempt(
               actual: actualUrl,
               passed: ok,
               durationMs: Date.now() - stepStart,
-              error: ok ? undefined : `Expected URL containing "${expected}", got "${actualUrl}"`,
+              error: ok ? undefined : `Expected URL ${step.exact ? '' : 'containing '}"${expected}", got "${actualUrl}"`,
             });
             if (!ok) {
               functionalFailed = true;
@@ -376,9 +415,11 @@ async function runSingleAttempt(
           }
           case 'assertAttribute': {
             const attrName = step.attribute || 'data-state';
-            const actualAttr = (await page.locator(target).first().getAttribute(attrName)) ?? '';
             const expected = (step.expected || '').trim();
-            const ok = actualAttr.includes(expected);
+            const [actualAttr, ok] = await settle(
+              async () => (await page.locator(target).first().getAttribute(attrName, { timeout: 10_000 })) ?? '',
+              (value) => matches(step, value, expected),
+            );
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -396,9 +437,8 @@ async function runSingleAttempt(
             break;
           }
           case 'assertCount': {
-            const count = await page.locator(target).count();
             const expected = Number(step.expected || 1);
-            const ok = count === expected;
+            const [count, ok] = await settle(() => page.locator(target).count(), (n) => n === expected);
             assertions.push({
               stepIndex: idx + 1,
               action: step.action,
@@ -432,7 +472,13 @@ async function runSingleAttempt(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         functionalFailed = true;
-        errorMessage = errorMessage || `Step ${idx + 1} (${step.action}): ${msg}`;
+        // A wrong value still lets the other checks say something. After an action that did not happen they
+        // would only look at the wrong page, each until its own timeout.
+        const stop = !step.action.startsWith('assert');
+        const skipped = stop ? job.steps.length - idx - 1 : 0;
+        errorMessage =
+          errorMessage ||
+          `Step ${idx + 1} (${step.action}): ${msg}${skipped ? ` (${skipped} following step${skipped === 1 ? '' : 's'} skipped)` : ''}`;
         assertions.push({
           stepIndex: idx + 1,
           action: step.action,
@@ -442,6 +488,7 @@ async function runSingleAttempt(
           durationMs: Date.now() - stepStart,
           error: msg,
         });
+        if (stop) break;
       }
     }
 
@@ -484,7 +531,7 @@ async function runSingleAttempt(
   let diffRatioPct = 0;
   let width = job.viewport.width;
   let height = job.viewport.height;
-  let visualFailed = false;
+  let visualReason = '';
   // A comparison that could not be carried out is a failure, never a pass. Storage outages are thrown so
   // the message is redelivered; a baseline that is gone or unreadable fails the job with a clear reason.
   let compareError = '';
@@ -513,7 +560,12 @@ async function runSingleAttempt(
       } else {
         let diff: ReturnType<typeof comparePngBuffers> | null = null;
         try {
-          diff = comparePngBuffers(baseBuf, screenshotBuf, 0.12, maskedBoxes);
+          diff = comparePngBuffers(
+            baseBuf,
+            screenshotBuf,
+            COLOR_TOLERANCE,
+            comparisonMasks(maskedBoxes, job.baselineMasks || []),
+          );
         } catch (err) {
           compareError = `Baseline image ${baselineS3Key} could not be compared: ${err instanceof Error ? err.message : String(err)}`;
         }
@@ -525,9 +577,7 @@ async function runSingleAttempt(
           diffS3Key = `runs/${job.runId}/${job.shardKey}/diff.png`;
           await storage.putBuffer(diffS3Key, diff.diffBuffer, 'image/png');
 
-          if (diffRatioPct > job.diffThresholdPct) {
-            visualFailed = true;
-          }
+          visualReason = visualChangeReason(diff, job);
         }
       }
     }
@@ -541,13 +591,13 @@ async function runSingleAttempt(
   let status: 'passed' | 'failed' | 'visual_diff' = 'passed';
   if (functionalFailed) {
     status = 'failed';
-  } else if (visualFailed) {
+  } else if (visualReason) {
     status = 'visual_diff';
+    errorMessage = visualReason;
   }
 
   return {
     status,
-    durationMs: Date.now() - started,
     assertions,
     consoleErrors,
     networkErrors,
@@ -580,7 +630,8 @@ export async function executePlaywrightShard(
   signal?: AbortSignal,
 ): Promise<JobExecutionReport> {
   const maxAttempts = 1 + Math.min(3, Math.max(0, job.maxRetries ?? 0));
-  let lastReport: Omit<JobExecutionReport, 'attemptCount' | 'isFlaky'> | null = null;
+  const started = Date.now(); // all attempts together: that is what the shard costs
+  let lastReport: Omit<JobExecutionReport, 'attemptCount' | 'isFlaky' | 'durationMs'> | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (signal?.aborted) throw new JobAbortedError(abortReason(signal));
@@ -588,6 +639,7 @@ export async function executePlaywrightShard(
     if (lastReport.status === 'passed') {
       return {
         ...lastReport,
+        durationMs: Date.now() - started,
         attemptCount: attempt,
         isFlaky: attempt > 1,
       };
@@ -606,6 +658,7 @@ export async function executePlaywrightShard(
 
   return {
     ...lastReport!,
+    durationMs: Date.now() - started,
     attemptCount: maxAttempts,
     isFlaky: false,
   };

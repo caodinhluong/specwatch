@@ -32,16 +32,20 @@ export function FleetWebhooksView({ suites, userRole }: Props) {
   }, [suites, suiteId]);
 
   const loadAll = useCallback(async () => {
-    // The audit trail lists every operator's e-mail address, so the API only serves it to admins.
-    const [wRes, lRes] = await Promise.all([
-      api.listWorkers(),
-      canAdmin ? api.listAuditLogs() : Promise.resolve({ logs: [] as AuditLogItem[] }),
-    ]);
-    setWorkers(wRes.workers);
-    setLogs(lRes.logs);
-    if (suiteId) {
-      const dRes = await api.listWebhookDeliveries(suiteId);
-      setDeliveries(dRes.deliveries);
+    try {
+      // The audit trail lists every operator's e-mail address, so the API only serves it to admins.
+      const [wRes, lRes] = await Promise.all([
+        api.listWorkers(),
+        canAdmin ? api.listAuditLogs() : Promise.resolve({ logs: [] as AuditLogItem[] }),
+      ]);
+      setWorkers(wRes.workers);
+      setLogs(lRes.logs);
+      if (suiteId) {
+        const dRes = await api.listWebhookDeliveries(suiteId);
+        setDeliveries(dRes.deliveries);
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Worker and webhook data could not be loaded');
     }
   }, [suiteId, canAdmin]);
 

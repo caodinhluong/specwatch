@@ -11,6 +11,7 @@ interface Props {
 export function AnalyticsView({ suites }: Props) {
   const [suiteId, setSuiteId] = useState(suites[0]?.id || '');
   const [data, setData] = useState<SuiteAnalyticsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!suiteId && suites[0]) setSuiteId(suites[0].id);
@@ -18,7 +19,21 @@ export function AnalyticsView({ suites }: Props) {
 
   useEffect(() => {
     if (!suiteId) return;
-    api.getSuiteAnalytics(suiteId).then(setData).catch(() => setData(null));
+    let left = false;
+    setError(null);
+    api.getSuiteAnalytics(suiteId).then(
+      (res) => {
+        if (!left) setData(res);
+      },
+      (err: unknown) => {
+        if (left) return;
+        setData(null);
+        setError(err instanceof Error ? err.message : 'Analytics could not be loaded');
+      },
+    );
+    return () => {
+      left = true;
+    };
   }, [suiteId]);
 
   return (
@@ -40,6 +55,12 @@ export function AnalyticsView({ suites }: Props) {
           ))}
         </select>
       </div>
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
 
       {/* Pass Rate Trend */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">

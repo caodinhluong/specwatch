@@ -34,6 +34,7 @@ import {
   api,
   artifactUrl,
   canRole,
+  formatDiffPct,
   isSessionChange,
   openEventStream,
   tokenStore,
@@ -92,6 +93,8 @@ function StatusBadge({ status }: { status: string }) {
   );
 }
 
+const isDemoSuite = (suite: SuiteItem) => suite.steps.some((s) => s.target?.includes('/demo-target'));
+
 export default function SpecWatchDashboard() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const userRef = useRef(user);
@@ -117,7 +120,8 @@ export default function SpecWatchDashboard() {
   const [triggering, setTriggering] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Kept apart from `error`, which every background refresh clears.
+  // Kept apart from `error`, which every background refresh clears. So is a run that could not be loaded.
+  const [runError, setRunError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -167,11 +171,15 @@ export default function SpecWatchDashboard() {
       // The user may have moved to another run while this one was loading.
       if (selectedRunRef.current !== runId) return;
       setRunDetail(detail);
+      setRunError(null);
       setInspectJob((prev) =>
         prev ? detail.jobs.find((j) => j.id === prev.id) || prev : null,
       );
-    } catch {
-      // Ignore transient refresh errors
+    } catch (err) {
+      if (selectedRunRef.current !== runId) return;
+      // A failed refresh keeps what is on screen, but another run must not stay there under this one's name.
+      setRunDetail((prev) => (prev?.run.id === runId ? prev : null));
+      setRunError(err instanceof Error ? err.message : 'The run could not be loaded');
     }
   }, [user]);
 
@@ -186,12 +194,19 @@ export default function SpecWatchDashboard() {
   // Real-time SSE stream backed by NATS Core
   useEffect(() => {
     if (!user) return;
+    // A run with a hundred shards sends hundreds of events within seconds: one reload serves all that arrive
+    // while it waits.
+    let pending: ReturnType<typeof setTimeout> | undefined;
     const close = openEventStream(() => {
-      void loadOverview();
-      if (selectedRunRef.current) void loadRunDetail(selectedRunRef.current);
+      pending ??= setTimeout(() => {
+        pending = undefined;
+        void loadOverview();
+        if (selectedRunRef.current) void loadRunDetail(selectedRunRef.current);
+      }, 250);
     }, setSseConnected);
     return () => {
       close();
+      clearTimeout(pending);
       setSseConnected(false);
     };
   }, [user, loadOverview, loadRunDetail]);
@@ -208,6 +223,7 @@ export default function SpecWatchDashboard() {
     setBuilderOpen(false);
     setPasswordOpen(false);
     setActionError(null);
+    setRunError(null);
   }, []);
 
   // Tabs share one session. When another tab signs in as somebody else, this one must not go on showing the
@@ -266,21 +282,25 @@ export default function SpecWatchDashboard() {
   const canReview = canRole(user.role, 'reviewer');
   const canAdmin = canRole(user.role, 'admin');
 
+  // Only the built-in demo page knows the two variants. For any other suite they would be made-up input.
   const handleRunSuite = async (suite: SuiteItem, regression: boolean) => {
     if (!canReview) return;
     setTriggering(`${suite.id}-${regression ? 'reg' : 'ok'}`);
+    setActionError(null);
     try {
       const res = await api.triggerRun(suite.id, {
         triggerSource: 'manual',
-        gitBranch: regression ? 'feat/checkout-redesign' : 'main',
-        gitSha: regression ? 'e4f91b2' : 'a81c04d',
-        varOverrides: regression ? { variant: 'regression' } : { variant: 'stable' },
+        ...(isDemoSuite(suite) && {
+          gitBranch: regression ? 'feat/checkout-redesign' : 'main',
+          gitSha: regression ? 'e4f91b2' : 'a81c04d',
+          varOverrides: { variant: regression ? 'regression' : 'stable' },
+        }),
       });
       setSelectedRunId(res.runId);
       await loadOverview();
       await loadRunDetail(res.runId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to trigger run');
+      setActionError(err instanceof Error ? err.message : 'Failed to trigger run');
     } finally {
       setTriggering(null);
     }
@@ -430,9 +450,9 @@ export default function SpecWatchDashboard() {
       </header>
 
       <main className="mx-auto max-w-7xl px-5 py-6 space-y-6">
-        {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200">
-            {error}
+        {(error || runError) && (
+          <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200">
+            {error || runError}
           </div>
         )}
 
@@ -493,7 +513,7 @@ export default function SpecWatchDashboard() {
                             slug: {suite.slug}
                           </span>
                           <span className="rounded bg-slate-950 border border-slate-800 px-2 py-0.5">
-                            diff &le; {suite.diffThresholdPct}%
+                            diff &le; {suite.diffThresholdPct}%{suite.maxDiffPixels > 0 && ` and ${suite.maxDiffPixels} px`}
                           </span>
                           <span className="rounded bg-slate-950 border border-slate-800 px-2 py-0.5">
                             retries: {suite.maxRetries}
@@ -515,18 +535,20 @@ export default function SpecWatchDashboard() {
                           className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
                         >
                           <Play className="h-3.5 w-3.5" />
-                          {triggering === `${suite.id}-ok` ? 'Queueing...' : 'Run Stable Matrix'}
+                          {triggering === `${suite.id}-ok` ? 'Queueing...' : isDemoSuite(suite) ? 'Run Stable Matrix' : 'Run Matrix'}
                         </button>
 
-                        <button
-                          type="button"
-                          disabled={Boolean(triggering) || !canReview}
-                          onClick={() => void handleRunSuite(suite, true)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
-                        >
-                          <Flame className="h-3.5 w-3.5" />
-                          {triggering === `${suite.id}-reg` ? 'Queueing...' : 'Inject Regression Run'}
-                        </button>
+                        {isDemoSuite(suite) && (
+                          <button
+                            type="button"
+                            disabled={Boolean(triggering) || !canReview}
+                            onClick={() => void handleRunSuite(suite, true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                          >
+                            <Flame className="h-3.5 w-3.5" />
+                            {triggering === `${suite.id}-reg` ? 'Queueing...' : 'Inject Regression Run'}
+                          </button>
+                        )}
 
                         <div className="ml-auto flex items-center gap-1.5">
                           {canAdmin && (
@@ -657,7 +679,10 @@ export default function SpecWatchDashboard() {
                         )}
                       <button
                         type="button"
-                        onClick={() => void api.downloadJUnitXML(runDetail.run.id)}
+                        onClick={() => {
+                          setActionError(null);
+                          api.downloadJUnitXML(runDetail.run.id).catch((err: Error) => setActionError(err.message));
+                        }}
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
                       >
                         <Download className="h-3.5 w-3.5 text-sky-400" /> JUnit XML
@@ -728,7 +753,7 @@ export default function SpecWatchDashboard() {
                             </div>
                             {job.diffRatioPct > 0 && (
                               <div className="absolute bottom-2 left-2 rounded bg-black/80 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300">
-                                {job.diffRatioPct.toFixed(2)}% pixel diff
+                                {formatDiffPct(job.diffRatioPct)} pixel diff
                               </div>
                             )}
                           </div>
@@ -754,8 +779,8 @@ export default function SpecWatchDashboard() {
                               </span>
                             </div>
 
-                            {job.errorMessage && (
-                              <p className="truncate font-mono text-[11px] text-rose-400">
+                            {job.errorMessage && job.status !== 'passed' && (
+                              <p title={job.errorMessage} className="truncate font-mono text-[11px] text-rose-400">
                                 {job.errorMessage}
                               </p>
                             )}

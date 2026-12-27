@@ -346,3 +346,79 @@ func TestIntegrationBulkApprovalKeepsARejectionMadeMeanwhile(t *testing.T) {
 		t.Fatalf("bulk approval overruled the rejection: %+v", a)
 	}
 }
+
+func TestIntegrationWorkersReceiveLimitsAndBaselineMasks(t *testing.T) {
+	env := setupIntegrationEnv(t)
+	suiteID := env.mustCreateSuite(t, map[string]any{"maskSelectors": []string{"#date"}})
+	limits := func(runID string) string {
+		t.Helper()
+		var got string
+		if err := env.srv.Pool.QueryRow(context.Background(), `
+			SELECT string_agg(DISTINCT message_json->>'maxDiffPixels', ',') FROM job_executions WHERE run_id = $1`, runID).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	// A new suite is strict unless it says otherwise.
+	first := env.mustTrigger(t, suiteID, nil)
+	if got := limits(first); got != "5" {
+		t.Fatalf("default limit in the job message: %s", got)
+	}
+	for value, want := range map[int]int{-1: 400, 100_000_001: 400, 0: 200} {
+		if got := env.status(t, http.MethodPatch, "/v1/suites/"+suiteID, env.ownerTok, map[string]any{"maxDiffPixels": value}); got != want {
+			t.Fatalf("maxDiffPixels %d: %d, want %d", value, got, want)
+		}
+	}
+
+	// A status that is none is refused instead of ignored, and "exact" reaches the worker.
+	steps := func(status string) map[string]any {
+		return map[string]any{"steps": []map[string]any{
+			{"action": "goto", "target": "{{baseUrl}}/", "expected": status},
+			{"action": "assertText", "target": "h1", "expected": "x", "exact": true},
+		}}
+	}
+	for status, want := range map[string]int{"4xx": 400, "40": 400, "404": 200} {
+		if got := env.status(t, http.MethodPatch, "/v1/suites/"+suiteID, env.ownerTok, steps(status)); got != want {
+			t.Fatalf("expected status %q: %d, want %d", status, got, want)
+		}
+	}
+
+	// The first run becomes the baseline, and where it was masked is told to whoever compares with it.
+	masks := []map[string]any{{"x": 1, "y": 2, "width": 30, "height": 4, "selector": "#date"}}
+	job := env.getRun(t, first).Jobs[0]
+	base := "/v1/internal/jobs/" + job.ID
+	if code, out := env.worker(t, base+"/start", map[string]any{"workerId": "w1"}); code != 200 || fmt.Sprint(out["baselineMasks"]) != "[]" {
+		t.Fatalf("start without a baseline: %d %v", code, out)
+	}
+	key := fmt.Sprintf("runs/%s/%s/actual.png", first, job.ShardKey)
+	if err := env.srv.Store.PutBytes(context.Background(), key, []byte("masked"), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := env.worker(t, base+"/complete", map[string]any{
+		"status": "passed", "actualS3Key": key, "workerId": "w1", "width": 1280, "height": 800, "maskedBoxes": masks,
+	}); code != 200 {
+		t.Fatalf("complete: %d %v", code, out)
+	}
+
+	second := env.mustTrigger(t, suiteID, nil)
+	if got := limits(second); got != "0" {
+		t.Fatalf("limit after the update: %s", got)
+	}
+	var exact bool
+	if err := env.srv.Pool.QueryRow(context.Background(), `
+		SELECT bool_and((message_json->'steps'->1->>'exact')::boolean) FROM job_executions WHERE run_id = $1`, second).Scan(&exact); err != nil || !exact {
+		t.Fatalf("exact did not reach the job message: %v %v", exact, err)
+	}
+	for _, j := range env.getRun(t, second).Jobs {
+		if j.ShardKey != job.ShardKey {
+			continue
+		}
+		_, out := env.worker(t, "/v1/internal/jobs/"+j.ID+"/start", map[string]any{"workerId": "w1"})
+		got, _ := json.Marshal(out["baselineMasks"])
+		want, _ := json.Marshal(masks)
+		if string(got) != string(want) {
+			t.Fatalf("baseline masks: %s, want %s", got, want)
+		}
+	}
+}

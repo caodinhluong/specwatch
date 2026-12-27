@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ type suiteDTO struct {
 	Viewports           []matrix.Viewport   `json:"viewports"`
 	MaskSelectors       []string            `json:"maskSelectors"`
 	DiffThresholdPct    float64             `json:"diffThresholdPct"`
+	MaxDiffPixels       int                 `json:"maxDiffPixels"`
 	MaxRetries          int                 `json:"maxRetries"`
 	ScheduleIntervalMin int                 `json:"scheduleIntervalMin"`
 	WebhookURL          string              `json:"webhookUrl"`
@@ -56,7 +58,7 @@ func (s *Server) handleListSuites(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.Pool.Query(r.Context(), `
 		SELECT s.id, s.name, s.slug, s.description, s.target_base_url,
 		       s.steps_json, s.dataset_json, s.viewports_json, s.mask_selectors_json,
-		       s.diff_threshold_pct, s.max_retries, s.schedule_interval_min,
+		       s.diff_threshold_pct, s.max_diff_pixels, s.max_retries, s.schedule_interval_min,
 		       s.webhook_url, s.webhook_format, s.webhook_secret, s.created_at,
 		       (SELECT COUNT(*)::int FROM runs r WHERE r.suite_id = s.id) AS run_count,
 		       (SELECT COUNT(*)::int FROM visual_baselines vb WHERE vb.suite_id = s.id) AS baseline_count
@@ -75,7 +77,7 @@ func (s *Server) handleListSuites(w http.ResponseWriter, r *http.Request) {
 		if err := rows.Scan(
 			&item.ID, &item.Name, &item.Slug, &item.Description, &item.TargetBaseURL,
 			&item.Steps, &item.Dataset, &item.Viewports, &item.MaskSelectors,
-			&item.DiffThresholdPct, &item.MaxRetries, &item.ScheduleIntervalMin,
+			&item.DiffThresholdPct, &item.MaxDiffPixels, &item.MaxRetries, &item.ScheduleIntervalMin,
 			&item.WebhookURL, &item.WebhookFormat, &secret, &item.CreatedAt,
 			&item.RunCount, &item.BaselineCount,
 		); err != nil {
@@ -97,6 +99,15 @@ func (s *Server) handleListSuites(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"suites": suites})
 }
 
+// defaultMaxDiffPixels is what a new suite allows. Rendering the same page twice in the same worker image gives
+// identical pixels, while turning a full stop into a comma already changes about ten.
+const (
+	defaultMaxDiffPixels = 5
+	errMaxDiffPixels     = "maxDiffPixels must be between 0 (no absolute limit) and 100000000"
+)
+
+func validMaxDiffPixels(n int) bool { return n >= 0 && n <= 100_000_000 }
+
 type createSuiteReq struct {
 	Name                string              `json:"name"`
 	Description         string              `json:"description"`
@@ -106,6 +117,7 @@ type createSuiteReq struct {
 	Viewports           []matrix.Viewport   `json:"viewports"`
 	MaskSelectors       []string            `json:"maskSelectors"`
 	DiffThresholdPct    float64             `json:"diffThresholdPct"`
+	MaxDiffPixels       *int                `json:"maxDiffPixels"`
 	MaxRetries          int                 `json:"maxRetries"`
 	ScheduleIntervalMin int                 `json:"scheduleIntervalMin"`
 	WebhookURL          string              `json:"webhookUrl"`
@@ -125,6 +137,14 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 	if req.DiffThresholdPct <= 0 {
 		req.DiffThresholdPct = 0.5
 	}
+	maxDiffPixels := defaultMaxDiffPixels
+	if req.MaxDiffPixels != nil {
+		maxDiffPixels = *req.MaxDiffPixels
+	}
+	if !validMaxDiffPixels(maxDiffPixels) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMaxDiffPixels})
+		return
+	}
 	if req.MaxRetries < 0 {
 		req.MaxRetries = 0
 	}
@@ -140,6 +160,10 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 	shards, err := matrix.ExpandMatrix(req.TargetBaseURL, req.Steps, req.Dataset, req.Viewports)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := validateExpectedStatus(shards); err != nil {
+		s.writeError(w, r, err, "")
 		return
 	}
 	if err := s.validateSuiteURLs(r.Context(), req.TargetBaseURL, req.WebhookURL, shards); err != nil {
@@ -161,13 +185,13 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 	err = s.Pool.QueryRow(r.Context(), `
 		INSERT INTO suites
 			(name, slug, description, target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json,
-			 diff_threshold_pct, max_retries, schedule_interval_min, webhook_url, webhook_format, webhook_secret)
-		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14)
+			 diff_threshold_pct, max_retries, schedule_interval_min, webhook_url, webhook_format, webhook_secret, max_diff_pixels)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11, $12, $13, $14, $15)
 		RETURNING id, created_at`,
 		strings.TrimSpace(req.Name), slug, req.Description, strings.TrimSpace(req.TargetBaseURL),
 		string(stepsB), string(dataB), string(vpB), string(maskB),
 		req.DiffThresholdPct, req.MaxRetries, req.ScheduleIntervalMin,
-		strings.TrimSpace(req.WebhookURL), req.WebhookFormat, secret,
+		strings.TrimSpace(req.WebhookURL), req.WebhookFormat, secret, maxDiffPixels,
 	).Scan(&id, &createdAt)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -189,6 +213,7 @@ func (s *Server) handleCreateSuite(w http.ResponseWriter, r *http.Request) {
 			Viewports:           req.Viewports,
 			MaskSelectors:       masks,
 			DiffThresholdPct:    req.DiffThresholdPct,
+			MaxDiffPixels:       maxDiffPixels,
 			MaxRetries:          req.MaxRetries,
 			ScheduleIntervalMin: req.ScheduleIntervalMin,
 			WebhookURL:          strings.TrimSpace(req.WebhookURL),
@@ -213,13 +238,13 @@ func (s *Server) handleGetSuite(w http.ResponseWriter, r *http.Request) {
 	err := s.Pool.QueryRow(r.Context(), `
 		SELECT id, name, slug, description, target_base_url,
 		       steps_json, dataset_json, viewports_json, mask_selectors_json,
-		       diff_threshold_pct, max_retries, schedule_interval_min,
+		       diff_threshold_pct, max_diff_pixels, max_retries, schedule_interval_min,
 		       webhook_url, webhook_format, webhook_secret, created_at
 		FROM suites WHERE id = $1`, id,
 	).Scan(
 		&item.ID, &item.Name, &item.Slug, &item.Description, &item.TargetBaseURL,
 		&item.Steps, &item.Dataset, &item.Viewports, &item.MaskSelectors,
-		&item.DiffThresholdPct, &item.MaxRetries, &item.ScheduleIntervalMin,
+		&item.DiffThresholdPct, &item.MaxDiffPixels, &item.MaxRetries, &item.ScheduleIntervalMin,
 		&item.WebhookURL, &item.WebhookFormat, &secret, &item.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -248,13 +273,13 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 	err := s.Pool.QueryRow(r.Context(), `
 		SELECT id, name, slug, description, target_base_url,
 		       steps_json, dataset_json, viewports_json, mask_selectors_json,
-		       diff_threshold_pct, max_retries, schedule_interval_min,
+		       diff_threshold_pct, max_diff_pixels, max_retries, schedule_interval_min,
 		       webhook_url, webhook_format, webhook_secret, created_at
 		FROM suites WHERE id = $1`, id,
 	).Scan(
 		&cur.ID, &cur.Name, &cur.Slug, &cur.Description, &cur.TargetBaseURL,
 		&cur.Steps, &cur.Dataset, &cur.Viewports, &cur.MaskSelectors,
-		&cur.DiffThresholdPct, &cur.MaxRetries, &cur.ScheduleIntervalMin,
+		&cur.DiffThresholdPct, &cur.MaxDiffPixels, &cur.MaxRetries, &cur.ScheduleIntervalMin,
 		&cur.WebhookURL, &cur.WebhookFormat, &secret, &cur.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -275,6 +300,7 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		Viewports           *[]matrix.Viewport   `json:"viewports"`
 		MaskSelectors       *[]string            `json:"maskSelectors"`
 		DiffThresholdPct    *float64             `json:"diffThresholdPct"`
+		MaxDiffPixels       *int                 `json:"maxDiffPixels"`
 		MaxRetries          *int                 `json:"maxRetries"`
 		ScheduleIntervalMin *int                 `json:"scheduleIntervalMin"`
 		WebhookURL          *string              `json:"webhookUrl"`
@@ -309,6 +335,13 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 	if patch.DiffThresholdPct != nil && *patch.DiffThresholdPct > 0 {
 		cur.DiffThresholdPct = *patch.DiffThresholdPct
 	}
+	if patch.MaxDiffPixels != nil {
+		if !validMaxDiffPixels(*patch.MaxDiffPixels) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMaxDiffPixels})
+			return
+		}
+		cur.MaxDiffPixels = *patch.MaxDiffPixels
+	}
 	if patch.MaxRetries != nil && *patch.MaxRetries >= 0 && *patch.MaxRetries <= 3 {
 		cur.MaxRetries = *patch.MaxRetries
 	}
@@ -327,6 +360,10 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := validateExpectedStatus(shards); err != nil {
+		s.writeError(w, r, err, "")
+		return
+	}
 	if err := s.validateSuiteURLs(r.Context(), cur.TargetBaseURL, cur.WebhookURL, shards); err != nil {
 		s.writeError(w, r, err, "")
 		return
@@ -343,12 +380,12 @@ func (s *Server) handleUpdateSuite(w http.ResponseWriter, r *http.Request) {
 		    steps_json = $4::jsonb, dataset_json = $5::jsonb, viewports_json = $6::jsonb,
 		    mask_selectors_json = $7::jsonb, diff_threshold_pct = $8,
 		    max_retries = $9, schedule_interval_min = $10,
-		    webhook_url = $11, webhook_format = $12, updated_at = NOW()
-		WHERE id = $13`,
+		    webhook_url = $11, webhook_format = $12, max_diff_pixels = $13, updated_at = NOW()
+		WHERE id = $14`,
 		cur.Name, cur.Description, cur.TargetBaseURL,
 		string(stepsB), string(dataB), string(vpB), string(maskB),
 		cur.DiffThresholdPct, cur.MaxRetries, cur.ScheduleIntervalMin,
-		cur.WebhookURL, cur.WebhookFormat, id,
+		cur.WebhookURL, cur.WebhookFormat, cur.MaxDiffPixels, id,
 	)
 	if err != nil {
 		s.internalError(w, r, err)
@@ -391,6 +428,22 @@ type triggerRunReq struct {
 	VarOverrides      map[string]string `json:"varOverrides"`
 	OnlyShardKeys     []string          `json:"onlyShardKeys,omitempty"`
 	ParentRunID       string            `json:"parentRunId,omitempty"`
+}
+
+var httpStatusRe = regexp.MustCompile(`^[1-5]\d\d$`)
+
+// validateExpectedStatus refuses a goto step whose expected status is no status. The worker would have to ignore
+// it, and the author would believe that an error page is being tested. Only checked when a suite is saved.
+func validateExpectedStatus(shards []matrix.ExpandedShard) error {
+	for _, sh := range shards {
+		for i, st := range sh.Steps {
+			want := strings.TrimSpace(st.Expected)
+			if st.Action == "goto" && want != "" && !httpStatusRe.MatchString(want) {
+				return badRequest("step %d (goto): expected must be an HTTP status such as 404, got %q", i+1, st.Expected)
+			}
+		}
+	}
+	return nil
 }
 
 // validateSuiteURLs applies the network guard to everything a suite can make SpecWatch connect to: the
@@ -442,12 +495,12 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 	var viewports []matrix.Viewport
 	var masks []string
 	var threshold float64
-	var maxRetries int
+	var maxDiffPixels, maxRetries int
 
 	err := s.Pool.QueryRow(ctx, `
-		SELECT target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json, diff_threshold_pct, max_retries
+		SELECT target_base_url, steps_json, dataset_json, viewports_json, mask_selectors_json, diff_threshold_pct, max_diff_pixels, max_retries
 		FROM suites WHERE id = $1`, suiteID,
-	).Scan(&baseURL, &steps, &dataset, &viewports, &masks, &threshold, &maxRetries)
+	).Scan(&baseURL, &steps, &dataset, &viewports, &masks, &threshold, &maxDiffPixels, &maxRetries)
 	if err != nil {
 		return "", 0, err
 	}
@@ -584,6 +637,7 @@ func (s *Server) triggerRunForSuite(ctx context.Context, suiteID string, req tri
 			MaxRetries:       maxRetries,
 			BaselineS3Key:    baseline.s3Key,
 			DiffThresholdPct: threshold,
+			MaxDiffPixels:    maxDiffPixels,
 		})
 		if err != nil {
 			return "", 0, err

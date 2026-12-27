@@ -6,9 +6,10 @@ import { AuthGate } from '@/components/AuthGate';
 import { VisualDiffViewer } from '@/components/VisualDiffViewer';
 import { SuiteBuilderModal } from '@/components/SuiteBuilderModal';
 import { BaselinesView } from '@/components/BaselinesView';
+import { AnalyticsView } from '@/components/AnalyticsView';
 import { CiSnippetModal } from '@/components/CiSnippetModal';
 import { TeamView } from '@/components/TeamView';
-import { api, tokenStore, type AccountItem, type JobExecution, type SuiteItem } from '@/lib/api';
+import { api, formatDiffPct, tokenStore, type AccountItem, type JobExecution, type SuiteItem } from '@/lib/api';
 
 afterEach(() => {
   cleanup();
@@ -149,7 +150,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
       diffPixels: 1500,
       totalPixels: 100000,
       diffRatioPct: 1.5,
-      errorMessage: '',
+      errorMessage: 'Page size changed from 1280x800 to 1280x900',
       workerId: 'worker-1',
     };
 
@@ -166,6 +167,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     }
 
     expect(screen.getByText(/FLAKY \(passed on retry\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Page size changed from 1280x800 to 1280x900')).toBeInTheDocument();
     expect(screen.getByText(/Load: 260ms/i)).toBeInTheDocument();
     expect(screen.getByText(/Masks \(1\)/i)).toBeInTheDocument();
 
@@ -265,6 +267,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
         viewports: [],
         maskSelectors: ["[data-testid='live-clock']"],
         diffThresholdPct: 0.5,
+        maxDiffPixels: 20,
         maxRetries: 1,
         scheduleIntervalMin: 0,
         webhookUrl: '',
@@ -333,6 +336,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
             viewports: [],
             maskSelectors: [],
             diffThresholdPct: 0.5,
+        maxDiffPixels: 20,
             maxRetries: 1,
             scheduleIntervalMin: 0,
             webhookUrl: '',
@@ -350,5 +354,82 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Rollback/i }));
     await waitFor(() => expect(rbSpy).toHaveBeenCalledWith('s1', 'pro__desktop', 1));
+  });
+
+  it('SuiteBuilderModal shows the inputs an action has and saves nothing it does not', async () => {
+    const createSpy = vi.spyOn(api, 'createSuite').mockResolvedValue({ suite: {} as SuiteItem });
+    render(<SuiteBuilderModal open editingSuite={null} defaultBaseUrl="http://localhost:8080" onClose={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText('Checkout Visual Guard'), { target: { value: 'Steps' } });
+
+    // Step 3 checks a text. As an attribute check it keeps the selector and gains the attribute's name.
+    fireEvent.change(screen.getByLabelText('Step 3 action'), { target: { value: 'assertAttribute' } });
+    fireEvent.change(screen.getByLabelText('Step 3 attribute'), { target: { value: 'aria-checked' } });
+    fireEvent.change(screen.getByLabelText('Step 3 expected'), { target: { value: 'true' } });
+    fireEvent.click(screen.getByLabelText('Step 3 exact'));
+    // Step 2 becomes a fill, then a click: the text typed for the fill must not be saved with the click.
+    fireEvent.change(screen.getByLabelText('Step 2 action'), { target: { value: 'fill' } });
+    fireEvent.change(screen.getByLabelText('Step 2 value'), { target: { value: 'gone' } });
+    fireEvent.change(screen.getByLabelText('Step 2 action'), { target: { value: 'click' } });
+    expect(screen.queryByLabelText('Step 2 value')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Dynamic mask selectors'), { target: { value: ':is(.a, .b)\n\n #clock ' } });
+    fireEvent.change(screen.getByLabelText('Max Changed Pixels (0=off)'), { target: { value: '0' } });
+    fireEvent.submit(screen.getByRole('button', { name: /Create Suite/i }).closest('form')!);
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    const saved = createSpy.mock.calls[0]![0];
+    expect(saved.steps[1]).toEqual({ action: 'click', target: "[data-testid='plan-title']" });
+    expect(saved.steps[2]).toEqual({
+      action: 'assertAttribute', target: "[data-testid='final-price']", attribute: 'aria-checked', expected: 'true', exact: true,
+    });
+    expect(saved.maskSelectors).toEqual([':is(.a, .b)', '#clock']);
+    expect(saved.maxDiffPixels).toBe(0);
+  });
+
+  it('SuiteBuilderModal saves an existing suite unchanged when nothing was edited', async () => {
+    const updateSpy = vi.spyOn(api, 'updateSuite').mockResolvedValue({ suite: {} as SuiteItem });
+    const suite = {
+      id: 's1', name: 'Existing', description: 'd', targetBaseUrl: 'https://shop.example.com', dataset: [{ name: 'a', vars: { x: '1' } }],
+      steps: [{ action: 'goto', target: '/', expected: '404' }, { action: 'assertText', target: 'h1', expected: 'Hi', exact: true }],
+      viewports: [{ name: 'tablet', width: 768, height: 1024 }], maskSelectors: [':is(.a, .b)', '#c'], diffThresholdPct: 1.5, maxDiffPixels: 0,
+      maxRetries: 2, scheduleIntervalMin: 30, webhookUrl: 'https://hooks.example.com/x', webhookFormat: 'slack' as const,
+    };
+    render(<SuiteBuilderModal open editingSuite={suite as unknown as SuiteItem} defaultBaseUrl="" onClose={vi.fn()} onSaved={vi.fn()} />);
+    fireEvent.submit(screen.getByRole('button', { name: /Save Changes/i }).closest('form')!);
+    const { id, ...fields } = suite;
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(id, fields));
+  });
+
+  it('BaselinesView never lists the baselines of one suite under another', async () => {
+    let answerB: (v: { baselines: [] }) => void = () => {};
+    vi.spyOn(api, 'listBaselines').mockImplementation((id) =>
+      id === 's1'
+        ? Promise.resolve({ baselines: [{ shardKey: 'default__desktop', s3Key: '', url: '', width: 1, height: 1, currentVersion: 1, updatedAt: '', versions: [] }] })
+        : new Promise((resolve) => (answerB = resolve)),
+    );
+    const suites = [{ id: 's1', name: 'A' }, { id: 's2', name: 'B' }] as SuiteItem[];
+    render(<BaselinesView suites={suites} userRole="reviewer" onUpdated={vi.fn()} />);
+    expect(await screen.findByText('default__desktop')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Select suite for baselines'), { target: { value: 's2' } });
+    expect(screen.queryByText('default__desktop')).not.toBeInTheDocument();
+    answerB({ baselines: [] });
+    expect(await screen.findByText(/No baselines recorded/)).toBeInTheDocument();
+  });
+
+  it('views say that loading failed instead of looking empty', async () => {
+    const suites = [{ id: 's1', name: 'Checkout' } as SuiteItem];
+    vi.spyOn(api, 'listBaselines').mockRejectedValue(new Error('storage is down'));
+    const { unmount } = render(<BaselinesView suites={suites} userRole="reviewer" onUpdated={vi.fn()} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('storage is down');
+    expect(screen.queryByText(/No baselines recorded/)).not.toBeInTheDocument();
+    unmount();
+
+    vi.spyOn(api, 'getSuiteAnalytics').mockRejectedValue(new Error('database is down'));
+    render(<AnalyticsView suites={suites} />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('database is down');
+  });
+
+  it('formatDiffPct does not round a real difference down to zero', () => {
+    expect([0, 0.0049, 0.01, 4.256].map(formatDiffPct)).toEqual(['0.00%', '<0.01%', '0.01%', '4.26%']);
   });
 });

@@ -19,23 +19,40 @@ interface Props {
   onSaved: () => void;
 }
 
-const ACTIONS = [
-  'goto',
-  'assertVisible',
-  'assertText',
-  'assertUrl',
-  'assertAttribute',
-  'assertCount',
-  'click',
-  'fill',
-  'selectOption',
-  'hover',
-  'press',
-  'waitForSelector',
-  'waitForTimeout',
-  'injectCss',
-  'screenshot',
-];
+type TextField = 'target' | 'attribute' | 'value' | 'expected';
+
+const SELECTOR = 'CSS selector';
+/** The inputs an action has, with their placeholders. The worker ignores every other field. */
+const ACTIONS: Record<string, Partial<Record<TextField, string>> & { exact?: true }> = {
+  goto: { target: 'URL', expected: 'HTTP status, if an error page is expected' },
+  assertVisible: { target: SELECTOR },
+  assertText: { target: SELECTOR, expected: 'expected text', exact: true },
+  assertUrl: { expected: 'expected URL', exact: true },
+  assertAttribute: { target: SELECTOR, attribute: 'attribute', expected: 'expected value', exact: true },
+  assertCount: { target: SELECTOR, expected: 'number of elements' },
+  click: { target: SELECTOR },
+  fill: { target: SELECTOR, value: 'text to enter' },
+  selectOption: { target: SELECTOR, value: 'option value' },
+  hover: { target: SELECTOR },
+  press: { target: SELECTOR, value: 'key, e.g. Enter' },
+  waitForSelector: { target: SELECTOR },
+  waitForTimeout: { value: 'milliseconds, 50 to 5000' },
+  injectCss: { value: 'CSS rules' },
+  screenshot: { target: 'label' },
+};
+const TEXT_FIELDS: TextField[] = ['target', 'attribute', 'value', 'expected'];
+
+/** Changes the action and drops what the new one has no input for, so that nothing invisible is saved. */
+function withAction(step: StepDef, action: string): StepDef {
+  const spec = ACTIONS[action];
+  if (!spec) return { ...step, action };
+  const next: StepDef = { action };
+  for (const field of TEXT_FIELDS) {
+    if (spec[field] && spec[field] === ACTIONS[step.action]?.[field] && step[field]) next[field] = step[field];
+  }
+  if (spec.exact && step.exact) next.exact = true;
+  return next;
+}
 
 const DEFAULT_STEPS: StepDef[] = [
   { action: 'goto', target: '{{baseUrl}}/demo-target?variant=stable&plan={{plan}}&coupon={{coupon}}' },
@@ -64,6 +81,7 @@ export function SuiteBuilderModal({
   const [description, setDescription] = useState('');
   const [targetBaseUrl, setTargetBaseUrl] = useState(defaultBaseUrl);
   const [diffThresholdPct, setDiffThresholdPct] = useState(0.5);
+  const [maxDiffPixels, setMaxDiffPixels] = useState(5);
   const [maxRetries, setMaxRetries] = useState(1);
   const [scheduleIntervalMin, setScheduleIntervalMin] = useState(0);
   const [maskSelectorsText, setMaskSelectorsText] = useState("[data-testid='live-clock']");
@@ -83,9 +101,10 @@ export function SuiteBuilderModal({
       setDescription(editingSuite.description);
       setTargetBaseUrl(editingSuite.targetBaseUrl);
       setDiffThresholdPct(editingSuite.diffThresholdPct);
+      setMaxDiffPixels(editingSuite.maxDiffPixels ?? 0);
       setMaxRetries(editingSuite.maxRetries ?? 0);
       setScheduleIntervalMin(editingSuite.scheduleIntervalMin ?? 0);
-      setMaskSelectorsText((editingSuite.maskSelectors || []).join(', '));
+      setMaskSelectorsText((editingSuite.maskSelectors || []).join('\n'));
       setWebhookUrl(editingSuite.webhookUrl || '');
       setWebhookFormat(editingSuite.webhookFormat || 'generic');
       setSteps(editingSuite.steps.length ? editingSuite.steps : DEFAULT_STEPS);
@@ -96,6 +115,7 @@ export function SuiteBuilderModal({
       setDescription('Custom data-driven Playwright & visual regression suite');
       setTargetBaseUrl(defaultBaseUrl);
       setDiffThresholdPct(0.5);
+      setMaxDiffPixels(5);
       setMaxRetries(1);
       setScheduleIntervalMin(0);
       setMaskSelectorsText("[data-testid='live-clock']");
@@ -108,6 +128,8 @@ export function SuiteBuilderModal({
   }, [open, editingSuite, defaultBaseUrl]);
 
   if (!open) return null;
+
+  const setStep = (idx: number, step: StepDef) => setSteps(steps.map((s, i) => (i === idx ? step : s)));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -123,7 +145,7 @@ export function SuiteBuilderModal({
     }
 
     const maskSelectors = maskSelectorsText
-      .split(',')
+      .split('\n')
       .map((s) => s.trim())
       .filter(Boolean);
 
@@ -138,6 +160,7 @@ export function SuiteBuilderModal({
         viewports,
         maskSelectors,
         diffThresholdPct,
+        maxDiffPixels,
         maxRetries,
         scheduleIntervalMin,
         webhookUrl: webhookUrl.trim(),
@@ -208,7 +231,7 @@ export function SuiteBuilderModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
             <div>
               <label className="block text-xs text-slate-400 mb-1">Diff Threshold (%)</label>
               <input
@@ -218,6 +241,21 @@ export function SuiteBuilderModal({
                 max="50"
                 value={diffThresholdPct}
                 onChange={(e) => setDiffThresholdPct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="max-diff-pixels" className="block text-xs text-slate-400 mb-1">
+                Max Changed Pixels (0=off)
+              </label>
+              <input
+                id="max-diff-pixels"
+                type="number"
+                min="0"
+                max="100000000"
+                title="Whichever limit is exceeded first makes the shard a visual diff. A changed page size always does."
+                value={maxDiffPixels}
+                onChange={(e) => setMaxDiffPixels(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white"
               />
             </div>
@@ -260,13 +298,14 @@ export function SuiteBuilderModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label className="block text-xs text-slate-400 mb-1">
-                Dynamic Mask Selectors (comma-separated CSS selectors)
+                Dynamic Mask Selectors (CSS selectors, one per line)
               </label>
-              <input
-                type="text"
+              <textarea
+                rows={2}
+                aria-label="Dynamic mask selectors"
                 value={maskSelectorsText}
                 onChange={(e) => setMaskSelectorsText(e.target.value)}
-                placeholder="[data-testid='live-clock'], .avatar"
+                placeholder={"[data-testid='live-clock']\n.avatar"}
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-sky-300"
               />
             </div>
@@ -300,50 +339,49 @@ export function SuiteBuilderModal({
             </div>
             <div className="space-y-2">
               {steps.map((st, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                <div key={idx} className="flex items-center gap-2">
                   <select
+                    aria-label={`Step ${idx + 1} action`}
                     value={st.action}
-                    onChange={(e) => {
-                      const next = [...steps];
-                      next[idx] = { ...st, action: e.target.value };
-                      setSteps(next);
-                    }}
-                    className="col-span-3 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-sky-300"
+                    onChange={(e) => setStep(idx, withAction(st, e.target.value))}
+                    className="w-40 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-sky-300"
                   >
-                    {ACTIONS.map((a) => (
+                    {Object.keys(ACTIONS).map((a) => (
                       <option key={a} value={a}>
                         {a}
                       </option>
                     ))}
                   </select>
-                  <input
-                    type="text"
-                    value={st.target || ''}
-                    onChange={(e) => {
-                      const next = [...steps];
-                      next[idx] = { ...st, target: e.target.value };
-                      setSteps(next);
-                    }}
-                    placeholder="target URL or CSS selector"
-                    className="col-span-5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-white"
-                  />
-                  <input
-                    type="text"
-                    value={st.expected || st.value || ''}
-                    onChange={(e) => {
-                      const next = [...steps];
-                      next[idx] = st.action.startsWith('assert')
-                        ? { ...st, expected: e.target.value }
-                        : { ...st, value: e.target.value };
-                      setSteps(next);
-                    }}
-                    placeholder="expected / value"
-                    className="col-span-3 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-emerald-300"
-                  />
+                  {TEXT_FIELDS.filter((field) => ACTIONS[st.action]?.[field]).map((field) => (
+                    <input
+                      key={field}
+                      type="text"
+                      aria-label={`Step ${idx + 1} ${field}`}
+                      title={ACTIONS[st.action]![field]}
+                      value={st[field] || ''}
+                      onChange={(e) => setStep(idx, { ...st, [field]: e.target.value })}
+                      placeholder={ACTIONS[st.action]![field]}
+                      className={`min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs ${
+                        field === 'target' ? 'flex-[2] text-white' : 'flex-1 text-emerald-300'
+                      }`}
+                    />
+                  ))}
+                  {ACTIONS[st.action]?.exact && (
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-400" title="Equal instead of contains">
+                      <input
+                        type="checkbox"
+                        aria-label={`Step ${idx + 1} exact`}
+                        checked={st.exact || false}
+                        onChange={(e) => setStep(idx, { ...st, exact: e.target.checked })}
+                      />
+                      exact
+                    </label>
+                  )}
                   <button
                     type="button"
+                    aria-label={`Remove step ${idx + 1}`}
                     onClick={() => setSteps(steps.filter((_, i) => i !== idx))}
-                    className="col-span-1 flex justify-center text-slate-500 hover:text-rose-400"
+                    className="shrink-0 text-slate-500 hover:text-rose-400"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

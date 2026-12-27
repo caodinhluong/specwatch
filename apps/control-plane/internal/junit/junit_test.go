@@ -17,7 +17,7 @@ func TestBuildXML(t *testing.T) {
 		FailedJobs: 2,
 	}, []JobResult{
 		{ShardKey: "pro__desktop", RowName: "Pro", ViewportName: "desktop", Status: "passed", DurationMs: 1200, IsFlaky: true, AttemptCount: 2},
-		{ShardKey: "pro__mobile", RowName: "Pro", ViewportName: "mobile", Status: "visual_diff", DurationMs: 950, DiffRatioPct: 4.25},
+		{ShardKey: "pro__mobile", RowName: "Pro", ViewportName: "mobile", Status: "visual_diff", DurationMs: 950, DiffRatioPct: 4.25, ErrorMessage: "Page size changed from 390x844 to 390x900"},
 		{ShardKey: "starter__desktop", RowName: "Starter", ViewportName: "desktop", Status: "failed", DurationMs: 800, ErrorMessage: `Expected "$19" <got> "$49"`},
 		{ShardKey: "team__desktop", RowName: "Team", ViewportName: "desktop", Status: "visual_diff", DiffRatioPct: 9.5, RejectedBy: "qa@example.com", RejectionNote: "header overlaps"},
 		{ShardKey: "team__mobile", RowName: "Team", ViewportName: "mobile", Status: "cancelled"},
@@ -35,6 +35,9 @@ func TestBuildXML(t *testing.T) {
 	}
 	if !strings.Contains(s, `type="VisualDiffUnreviewed"`) || !strings.Contains(s, `type="AssertionFailure"`) {
 		t.Fatalf("expected VisualDiffUnreviewed & AssertionFailure tags, got:\n%s", s)
+	}
+	if !strings.Contains(s, "awaiting review: Page size changed from 390x844 to 390x900") {
+		t.Fatalf("a visual diff must say what is different, got:\n%s", s)
 	}
 	if !strings.Contains(s, "FLAKY: passed on attempt 2") {
 		t.Fatalf("expected flaky note in system-out, got:\n%s", s)

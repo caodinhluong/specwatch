@@ -1,3 +1,5 @@
+import type { MaskBox } from './visual.js';
+
 export class ControlPlaneError extends Error {
   constructor(
     readonly path: string,
@@ -17,6 +19,7 @@ export interface StartResponse {
   reason?: string;
   /** Current baseline of the shard, "" when there is none yet. */
   baselineS3Key?: string;
+  baselineMasks?: MaskBox[];
   leaseSec?: number;
   maxRuntimeSec?: number;
 }

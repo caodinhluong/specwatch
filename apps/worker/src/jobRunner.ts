@@ -121,6 +121,7 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
   }
   // The queue message may predate the latest approval; the control plane's answer is authoritative.
   job.baselineS3Key = lease.baselineS3Key || '';
+  job.baselineMasks = lease.baselineMasks || [];
 
   // --- run ---------------------------------------------------------------------------------------------
   const started = Date.now();

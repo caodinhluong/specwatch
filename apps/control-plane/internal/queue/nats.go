@@ -43,6 +43,7 @@ type JobMessage struct {
 	MaxRetries       int               `json:"maxRetries"`
 	BaselineS3Key    string            `json:"baselineS3Key"`
 	DiffThresholdPct float64           `json:"diffThresholdPct"`
+	MaxDiffPixels    int               `json:"maxDiffPixels"`
 }
 
 type LiveEvent struct {
