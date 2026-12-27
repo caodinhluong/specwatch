@@ -13,6 +13,7 @@
  */
 import { ControlPlaneError, type ControlPlane } from './controlPlane.js';
 import { JobAbortedError, type JobExecutionReport, type JobMessage } from './executor.js';
+import { errorText, log as defaultLog, type Log } from './log.js';
 
 /** Must equal `MaxDeliver` of the consumer (apps/control-plane/internal/queue/nats.go). */
 export const MAX_DELIVER = 5;
@@ -36,7 +37,7 @@ export interface RunnerDeps {
   jobDeadlineSec: number;
   /** Fires when the worker is shutting down and in-flight jobs must be handed back. */
   shutdownSignal?: AbortSignal;
-  log?: (line: string) => void;
+  log?: Log;
   /** Overridable for tests. */
   heartbeatIntervalMs?: number;
 }
@@ -80,7 +81,7 @@ function emptyReport(workerId: string, durationMs: number, errorMessage: string)
 }
 
 export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promise<Outcome> {
-  const log = deps.log ?? ((line: string) => console.log(line));
+  const baseLog = deps.log ?? defaultLog;
   const cp = deps.controlPlane;
   const delivery = msg.info.deliveryCount;
 
@@ -91,10 +92,13 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
       throw new Error('missing jobId or steps');
     }
   } catch (err) {
-    log(`[specwatch-worker] Malformed job payload, terminating message: ${err instanceof Error ? err.message : err}`);
+    baseLog('ERROR', 'malformed job payload, terminating the message', { delivery, error: errorText(err) });
     msg.term('malformed payload');
     return 'malformed';
   }
+
+  const log: Log = (level, text, fields) =>
+    baseLog(level, text, { jobId: job.jobId, runId: job.runId, shard: job.shardKey, delivery, ...fields });
 
   // --- claim -------------------------------------------------------------------------------------------
   let lease: Awaited<ReturnType<ControlPlane['startJob']>>;
@@ -102,16 +106,16 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
     lease = await cp.startJob(job.jobId);
   } catch (err) {
     if (err instanceof ControlPlaneError && err.status === 404) {
-      log(`[specwatch-worker] Job ${job.jobId} no longer exists, terminating message`);
+      log('WARN', 'job no longer exists, terminating the message');
       msg.term('unknown job');
       return 'unknown-job';
     }
-    log(`[specwatch-worker] /start failed for shard=${job.shardKey} (delivery ${delivery}): ${err instanceof Error ? err.message : err}`);
+    log('WARN', 'claiming the job failed', { error: errorText(err) });
     msg.nak(backoffMs(delivery));
     return 'handed-back';
   }
   if (lease.skip) {
-    log(`[specwatch-worker] Skipping shard=${job.shardKey}: ${lease.reason || 'not runnable'}`);
+    log('INFO', 'job skipped', { reason: lease.reason || 'not runnable' });
     msg.ack();
     return 'skipped';
   }
@@ -151,7 +155,7 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
       })
       .catch((err: unknown) => {
         // A missed beat is not fatal: the lease outlives several of them, and /complete is idempotent.
-        log(`[specwatch-worker] Job heartbeat failed for shard=${job.shardKey}: ${err instanceof Error ? err.message : err}`);
+        log('WARN', 'job heartbeat failed', { error: errorText(err) });
       })
       .finally(() => {
         beating = false;
@@ -179,14 +183,14 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
         await cp.completeJob(job.jobId, emptyReport(deps.workerId, Date.now() - started, message));
         msg.ack();
       } catch (err) {
-        log(`[specwatch-worker] Could not report final failure of shard=${job.shardKey}: ${err instanceof Error ? err.message : err}`);
+        log('ERROR', 'the final failure could not be reported', { error: errorText(err) });
         msg.term('delivery budget exhausted');
       }
       return 'failed-final';
     }
     // Free the job so that whichever worker gets the redelivery may start it straight away.
     await cp.releaseJob(job.jobId).catch((err: unknown) => {
-      log(`[specwatch-worker] Release failed for shard=${job.shardKey}: ${err instanceof Error ? err.message : err}`);
+      log('WARN', 'releasing the job failed', { error: errorText(err) });
     });
     msg.nak(shuttingDown ? 1000 : backoffMs(delivery));
     return 'handed-back';
@@ -200,26 +204,26 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
       stopTimers();
       if (err instanceof JobAbortedError || abort.signal.aborted) {
         if (ownershipLost) {
-          log(`[specwatch-worker] Stopped shard=${job.shardKey}: cancelled or reassigned by the control plane`);
+          log('INFO', 'job stopped: cancelled or reassigned by the control plane');
           msg.ack();
           return 'ownership-lost';
         }
         if (timedOut) {
           const message = `timeout: job exceeded the ${deadlineSec}s deadline on ${deps.workerId}`;
-          log(`[specwatch-worker] Shard ${job.shardKey} ${message}`);
+          log('WARN', 'job exceeded its deadline', { deadlineSec });
           try {
             await cp.completeJob(job.jobId, emptyReport(deps.workerId, Date.now() - started, message));
             msg.ack();
             return 'timed-out';
           } catch (reportErr) {
-            return await handBack(`${message}; reporting it failed: ${reportErr instanceof Error ? reportErr.message : reportErr}`);
+            return await handBack(`${message}; reporting it failed: ${errorText(reportErr)}`);
           }
         }
-        log(`[specwatch-worker] Handing back shard=${job.shardKey}: worker is shutting down`);
+        log('INFO', 'handing the job back: the worker is shutting down');
         return await handBack('worker shut down mid-job');
       }
-      const why = err instanceof Error ? err.message : String(err);
-      log(`[specwatch-worker] Shard ${job.shardKey} error on delivery ${delivery}/${MAX_DELIVER}: ${why}`);
+      const why = errorText(err);
+      log('ERROR', 'job execution failed', { maxDeliver: MAX_DELIVER, error: why });
       return await handBack(why);
     }
 
@@ -227,8 +231,8 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
     try {
       await cp.completeJob(job.jobId, report);
     } catch (err) {
-      const why = err instanceof Error ? err.message : String(err);
-      log(`[specwatch-worker] /complete failed for shard=${job.shardKey} on delivery ${delivery}/${MAX_DELIVER}: ${why}`);
+      const why = errorText(err);
+      log('ERROR', 'reporting the result failed', { maxDeliver: MAX_DELIVER, error: why });
       if (delivery >= MAX_DELIVER) {
         msg.term('result could not be reported');
         return 'failed-final';
@@ -238,9 +242,13 @@ export async function handleDelivery(deps: RunnerDeps, msg: QueueMessage): Promi
       return 'handed-back';
     }
     msg.ack();
-    log(
-      `[specwatch-worker] Completed shard=${job.shardKey} status=${report.status} attempts=${report.attemptCount} flaky=${report.isFlaky} diff=${report.diffRatioPct}% (${report.durationMs}ms)`,
-    );
+    log('INFO', 'job completed', {
+      status: report.status,
+      attempts: report.attemptCount,
+      flaky: report.isFlaky,
+      diffRatioPct: report.diffRatioPct,
+      durationMs: report.durationMs,
+    });
     return 'completed';
   } finally {
     stopTimers();

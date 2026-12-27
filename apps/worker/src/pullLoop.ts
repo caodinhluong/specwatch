@@ -1,4 +1,5 @@
 import type { JsMsg } from 'nats';
+import { errorText, log as defaultLog, type Log } from './log.js';
 
 /** The part of a JetStream consumer the loop needs. */
 export interface PullSource {
@@ -16,7 +17,7 @@ export interface PullLoopOptions {
   inFlight: Set<Promise<void>>;
   pullExpiresMs?: number;
   retryDelayMs?: number;
-  log?: (line: string) => void;
+  log?: Log;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -30,7 +31,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * messages out to this worker than `concurrency`.
  */
 export async function runPullLoop(opts: PullLoopOptions): Promise<void> {
-  const log = opts.log ?? ((line: string) => console.warn(line));
+  const log = opts.log ?? defaultLog;
   const expires = opts.pullExpiresMs ?? 5000;
   let consumer = await opts.getConsumer();
 
@@ -44,7 +45,7 @@ export async function runPullLoop(opts: PullLoopOptions): Promise<void> {
       msg = await consumer.next({ expires });
     } catch (err) {
       if (opts.shouldStop()) break;
-      log(`[specwatch-worker] Pull failed, retrying: ${err instanceof Error ? err.message : err}`);
+      log('WARN', 'pulling a job failed, retrying', { error: errorText(err) });
       await sleep(opts.retryDelayMs ?? 2000);
       consumer = await opts.getConsumer().catch(() => consumer);
       continue;
@@ -53,7 +54,7 @@ export async function runPullLoop(opts: PullLoopOptions): Promise<void> {
 
     const delivered = msg;
     const task = opts.handle(delivered).catch((err: unknown) => {
-      log(`[specwatch-worker] Unexpected error while handling a delivery: ${err instanceof Error ? err.message : err}`);
+      log('ERROR', 'unexpected error while handling a delivery', { error: errorText(err) });
       try {
         delivered.nak(5000);
       } catch {

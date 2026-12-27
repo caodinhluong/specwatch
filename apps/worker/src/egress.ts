@@ -15,6 +15,7 @@ import dns from 'node:dns';
 import http from 'node:http';
 import net from 'node:net';
 import type { Duplex } from 'node:stream';
+import type { Log } from './log.js';
 
 export const EGRESS_BLOCK_HEADER = 'x-specwatch-egress';
 
@@ -212,7 +213,7 @@ function splitHostPort(authority: string, defaultPort: number): { host: string; 
  */
 export async function startEgressProxy(
   policy: EgressPolicy,
-  opts: { log?: (line: string) => void; connectTimeoutMs?: number } = {},
+  opts: { log?: Log; connectTimeoutMs?: number } = {},
 ): Promise<EgressProxy> {
   const log = opts.log ?? (() => {});
   const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
@@ -221,7 +222,7 @@ export async function startEgressProxy(
 
   const refuse = (target: string, reason: string) => {
     blocked++;
-    log(`[specwatch-worker] egress blocked: ${target} (${reason})`);
+    log('WARN', 'egress blocked', { target, reason });
   };
 
   const server = http.createServer((req, res) => {

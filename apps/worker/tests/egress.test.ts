@@ -177,7 +177,7 @@ describe('egress proxy', () => {
     await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
     targetPort = (target.address() as AddressInfo).port;
     // Only this exact host:port is allowed.
-    proxy = await startEgressProxy(new EgressPolicy([`127.0.0.1:${targetPort}`]), { log: (l) => logs.push(l) });
+    proxy = await startEgressProxy(new EgressPolicy([`127.0.0.1:${targetPort}`]), { log: (_level, msg, fields) => void logs.push(`${msg} ${fields?.target}`) });
   });
 
   afterAll(async () => {

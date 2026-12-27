@@ -1,5 +1,6 @@
 import { chromium, type Browser } from 'playwright';
 import { type EgressPolicy, type EgressProxy, startEgressProxy } from './egress.js';
+import type { Log } from './log.js';
 
 export interface GuardedBrowser {
   browser: Browser;
@@ -16,7 +17,7 @@ export interface GuardedBrowser {
  */
 export async function launchGuardedBrowser(
   policy: EgressPolicy,
-  opts: { executablePath?: string; log?: (line: string) => void } = {},
+  opts: { executablePath?: string; log?: Log } = {},
 ): Promise<GuardedBrowser> {
   const proxy = await startEgressProxy(policy, { log: opts.log });
   try {
