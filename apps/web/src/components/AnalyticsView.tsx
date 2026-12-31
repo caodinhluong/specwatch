@@ -1,11 +1,45 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { BarChart3, Clock, Sparkles } from 'lucide-react';
 import { api, type SuiteAnalyticsResponse, type SuiteItem } from '@/lib/api';
 
 interface Props {
   suites: SuiteItem[];
+}
+
+// Lucian UX/UI Prompt #238 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#238
+function TrendBars({ trend }: { trend: SuiteAnalyticsResponse['trend'] }) {
+  const [shownId, setShownId] = useState(trend[0]?.runId);
+  const shown = trend.find((pt) => pt.runId === shownId) ?? trend[0];
+  if (!shown) return null;
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="u238-bar -m-1 box-content overflow-x-auto p-1">
+        {[...trend].reverse().map((pt, i) => (
+          <button
+            key={pt.runId}
+            type="button"
+            aria-pressed={pt === shown}
+            aria-label={`Run ${pt.runId.slice(0, 8)}: ${pt.status}, ${pt.passRatePct}% passed`}
+            onClick={() => setShownId(pt.runId)}
+            onPointerEnter={() => setShownId(pt.runId)}
+            onFocus={() => setShownId(pt.runId)}
+            className={pt.status === 'passed' ? 'ok' : undefined}
+          >
+            <i style={{ height: `${Math.max(8, pt.passRatePct)}%`, '--i': i } as CSSProperties} />
+          </button>
+        ))}
+      </div>
+      <p className="font-mono text-xs text-slate-400">
+        <strong className={shown.status === 'passed' ? 'text-emerald-300' : 'text-rose-300'}>
+          {shown.passRatePct}% passed
+        </strong>{' '}
+        · run {shown.runId.slice(0, 8)} · {shown.gitBranch || 'no branch'} · {shown.totalJobs} shards ·{' '}
+        {shown.visualDiffs} visual diffs · {shown.flakyJobs} flaky · {new Date(shown.createdAt).toLocaleString()}
+      </p>
+    </div>
+  );
 }
 
 export function AnalyticsView({ suites }: Props) {
@@ -70,24 +104,7 @@ export function AnalyticsView({ suites }: Props) {
         {!data || data.trend.length === 0 ? (
           <p className="text-xs text-slate-500">Run this suite at least once to see trend metrics.</p>
         ) : (
-          <div className="flex items-end gap-2 h-36 pt-4 overflow-x-auto">
-            {[...data.trend].reverse().map((pt) => (
-              <div key={pt.runId} className="flex flex-col items-center gap-1.5 min-w-[36px]">
-                <span className="font-mono text-[10px] text-slate-400">{pt.passRatePct}%</span>
-                <div className="w-7 h-24 rounded-md bg-slate-950 border border-slate-800 flex items-end overflow-hidden">
-                  <div
-                    className={`w-full transition-all ${
-                      pt.status === 'passed' ? 'bg-emerald-500' : 'bg-rose-500'
-                    }`}
-                    style={{ height: `${Math.max(8, pt.passRatePct)}%` }}
-                  />
-                </div>
-                <span className="font-mono text-[10px] text-slate-500 truncate max-w-[44px]">
-                  {pt.runId.slice(0, 5)}
-                </span>
-              </div>
-            ))}
-          </div>
+          <TrendBars trend={data.trend} />
         )}
       </div>
 

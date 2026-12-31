@@ -9,6 +9,8 @@ import { BaselinesView } from '@/components/BaselinesView';
 import { AnalyticsView } from '@/components/AnalyticsView';
 import { CiSnippetModal } from '@/components/CiSnippetModal';
 import { TeamView } from '@/components/TeamView';
+import { CopyButton } from '@/components/CopyButton';
+import { QueueBar } from '@/components/QueueBar';
 import { api, formatDiffPct, tokenStore, type AccountItem, type JobExecution, type SuiteItem } from '@/lib/api';
 
 afterEach(() => {
@@ -112,6 +114,19 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('last active owner');
     expect(updateSpy).toHaveBeenCalledWith('u1', { role: 'viewer' });
     expect(screen.getByLabelText('Role of o@example.com')).toHaveValue('owner');
+
+    // Disabling asks first, and does nothing when it is called off.
+    updateSpy.mockReset().mockResolvedValue({ user: invited });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Disable n@example.com' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: 'Disable n@example.com' }));
+    expect(screen.getByRole('alertdialog', { name: 'Disable n@example.com?' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(updateSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Disable n@example.com' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Disable account' }));
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith('u2', { disabled: true }));
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   });
 
   it('VisualDiffViewer switches across Split Slider & Onion Skin, displays Web Vitals/Masks/Flaky, and enforces RBAC on review decisions', async () => {
@@ -170,6 +185,15 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     expect(screen.getByText('Page size changed from 1280x800 to 1280x900')).toBeInTheDocument();
     expect(screen.getByText(/Load: 260ms/i)).toBeInTheDocument();
     expect(screen.getByText(/Masks \(1\)/i)).toBeInTheDocument();
+
+    // The split slider works from the keyboard and only ever clips the baseline.
+    const slider = screen.getByRole('slider', { name: 'Split slider position' });
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(slider).toHaveAttribute('aria-valuenow', '51');
+    fireEvent.keyDown(slider, { key: 'End' });
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    expect(slider).toHaveAttribute('aria-valuenow', '100');
+    expect(screen.getByText('Right: Actual (0%)')).toBeInTheDocument();
 
     // Switch to Onion Skin mode
     fireEvent.click(screen.getByRole('button', { name: /Onion Skin/i }));
@@ -312,7 +336,7 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
           updatedAt: new Date().toISOString(),
           versions: [
             { id: 'v2', versionNum: 2, s3Key: 'baselines/s1/pro__desktop/v2.png', approvedBy: 'reviewer@specwatch.dev', note: 'Approved redesign', createdAt: new Date().toISOString() },
-            { id: 'v1', versionNum: 1, s3Key: 'baselines/s1/pro__desktop/v1.png', approvedBy: 'auto-bootstrap', note: 'Initial', createdAt: new Date().toISOString() },
+            { id: 'v1', versionNum: 1, s3Key: 'baselines/s1/pro__desktop/v1.png', url: '/v1/artifacts/v1.png?sig=v1', approvedBy: 'auto-bootstrap', note: 'Initial', createdAt: new Date().toISOString() },
           ],
         },
       ],
@@ -352,7 +376,14 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     await waitFor(() => expect(screen.getByText('pro__desktop')).toBeInTheDocument());
     expect(screen.getByText('ACTIVE')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Rollback/i }));
+    expect(screen.getByRole('img')).toHaveAttribute('src', expect.stringContaining('sig=dd'));
+    // The version in force has nothing to roll back to; picking an old one shows its own picture first.
+    expect(screen.queryByRole('button', { name: /Rollback/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'v1' }));
+    expect(screen.getByRole('img')).toHaveAttribute('src', expect.stringContaining('sig=v1'));
+    expect(screen.getByText('Initial')).toBeInTheDocument();
+    expect(screen.queryByText('ACTIVE')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Rollback to v1' }));
     await waitFor(() => expect(rbSpy).toHaveBeenCalledWith('s1', 'pro__desktop', 1));
   });
 
@@ -427,6 +458,43 @@ describe('Layer 2 — SpecWatch Next.js 15 React Component Tests', () => {
     vi.spyOn(api, 'getSuiteAnalytics').mockRejectedValue(new Error('database is down'));
     render(<AnalyticsView suites={suites} />);
     expect(await screen.findByRole('alert')).toHaveTextContent('database is down');
+  });
+
+  it('AnalyticsView shows the newest run first and the details of the bar the user picks', async () => {
+    const pt = { totalJobs: 4, flakyJobs: 0, createdAt: '2026-12-26T10:00:00Z' };
+    vi.spyOn(api, 'getSuiteAnalytics').mockResolvedValue({
+      suiteId: 's1',
+      trend: [
+        { ...pt, runId: 'bbbbbbbb-2', status: 'failed', passRatePct: 50, visualDiffs: 2, gitBranch: 'feat/x' },
+        { ...pt, runId: 'aaaaaaaa-1', status: 'passed', passRatePct: 100, visualDiffs: 0, gitBranch: 'main' },
+      ],
+      shards: [],
+    });
+    render(<AnalyticsView suites={[{ id: 's1', name: 'Checkout' } as SuiteItem]} />);
+    const bars = await screen.findAllByRole('button', { name: /^Run / });
+    expect(bars.map((b) => b.getAttribute('aria-label'))).toEqual(['Run aaaaaaaa: passed, 100% passed', 'Run bbbbbbbb: failed, 50% passed']);
+    expect(screen.getByText(/run bbbbbbbb · feat\/x · 4 shards · 2 visual diffs/)).toBeInTheDocument();
+    fireEvent.click(bars[0]!);
+    expect(screen.getByText(/run aaaaaaaa · main/)).toBeInTheDocument();
+  });
+
+  it('QueueBar gives no number until a shard is done, then the share that is', () => {
+    const { rerender } = render(<QueueBar status="queued" done={0} total={4} />);
+    expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+    rerender(<QueueBar status="running" done={3} total={4} />);
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '3');
+    expect(screen.getByText('3/4 shards done')).toBeInTheDocument();
+  });
+
+  it('CopyButton says "Copied" only when the clipboard took the text', async () => {
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied')).mockResolvedValue();
+    render(<CopyButton text="swci_1" label="Copy token" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('Copied')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Copy token' }));
+    expect(await screen.findByText('Copied')).toBeInTheDocument();
+    expect(writeText).toHaveBeenLastCalledWith('swci_1');
   });
 
   it('formatDiffPct does not round a real difference down to zero', () => {

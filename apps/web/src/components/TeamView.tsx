@@ -1,8 +1,10 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, KeyRound, UserPlus, Users } from 'lucide-react';
+import { KeyRound, UserPlus, Users } from 'lucide-react';
 import { ROLE_RANK, api, type AccountItem, type UserRole } from '@/lib/api';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { CopyButton } from '@/components/CopyButton';
 
 const ROLES = Object.keys(ROLE_RANK) as UserRole[];
 
@@ -24,7 +26,7 @@ export function TeamView({ currentUserId, onSelfChanged }: Props) {
   const [name, setName] = useState('');
   const [role, setRole] = useState<UserRole>('viewer');
   const [link, setLink] = useState<{ email: string; url: string; expiresAt: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [disabling, setDisabling] = useState<AccountItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -53,7 +55,6 @@ export function TeamView({ currentUserId, onSelfChanged }: Props) {
 
   // The token sits behind the "#", which browsers do not send to any server.
   const showLink = (forEmail: string, l: { token: string; expiresAt: string }) => {
-    setCopied(false);
     setLink({ email: forEmail, url: `${window.location.origin}/#setup=${l.token}`, expiresAt: l.expiresAt });
   };
 
@@ -102,14 +103,8 @@ export function TeamView({ currentUserId, onSelfChanged }: Props) {
               <code data-testid="password-link" className="min-w-0 flex-1 break-all font-mono text-xs text-white">
                 {link.url}
               </code>
-              <button
-                type="button"
-                onClick={() => void navigator.clipboard.writeText(link.url).then(() => setCopied(true))}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-              >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Copied' : 'Copy link'}
-              </button>
+              {/* Keyed by link: "Copied" must not carry over to the next one. */}
+              <CopyButton key={link.url} text={link.url} label="Copy link" />
             </div>
           </div>
         )}
@@ -179,11 +174,7 @@ export function TeamView({ currentUserId, onSelfChanged }: Props) {
                     type="button"
                     disabled={busy}
                     aria-label={`${u.status === 'disabled' ? 'Enable' : 'Disable'} ${u.email}`}
-                    onClick={() => {
-                      const disabled = u.status !== 'disabled';
-                      if (disabled && !window.confirm(`Disable ${u.email}? They are signed out at once.`)) return;
-                      void update(u.id, { disabled });
-                    }}
+                    onClick={() => (u.status === 'disabled' ? void update(u.id, { disabled: false }) : setDisabling(u))}
                     className="font-semibold text-rose-300 hover:text-rose-200 disabled:opacity-40"
                   >
                     {u.status === 'disabled' ? 'Enable' : 'Disable'}
@@ -194,6 +185,16 @@ export function TeamView({ currentUserId, onSelfChanged }: Props) {
           </tbody>
         </table>
       </section>
+
+      {disabling && (
+        <ConfirmDialog
+          title={`Disable ${disabling.email}?`}
+          message="They are signed out at once. You can enable the account again later."
+          confirmLabel="Disable account"
+          onConfirm={() => void update(disabling.id, { disabled: true })}
+          onClose={() => setDisabling(null)}
+        />
+      )}
     </div>
   );
 }

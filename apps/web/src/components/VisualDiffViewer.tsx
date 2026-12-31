@@ -18,6 +18,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api, artifactUrl, canRole, formatDiffPct, type JobExecution, type UserRole } from '@/lib/api';
+import { CompareSlider } from '@/components/CompareSlider';
 
 type ViewMode = 'slider' | 'onion' | 'side-by-side' | 'diff';
 
@@ -252,33 +253,12 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                 <div className="space-y-3">
                   <div className="flex items-center justify-between text-xs text-slate-400">
                     <span>
-                      Left: Baseline{job.baselineVersion ? ` v${job.baselineVersion}` : ''} ({sliderPct}%)
+                      Left: Baseline{job.baselineVersion ? ` v${job.baselineVersion}` : ''} ({Math.round(sliderPct)}%)
                     </span>
-                    <input
-                      aria-label="Split slider position"
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={sliderPct}
-                      onChange={(e) => setSliderPct(Number(e.target.value))}
-                      className="w-64 accent-sky-400"
-                    />
-                    <span>Right: Actual ({100 - sliderPct}%)</span>
+                    <span>Right: Actual ({100 - Math.round(sliderPct)}%)</span>
                   </div>
-
-                  <div className="relative mx-auto grid w-full max-w-4xl items-start overflow-hidden rounded-lg border border-slate-700 bg-slate-950 select-none">
-                    {/* Both images share one grid cell: the longer page decides the height, nothing is cut off. */}
-                    <img src={actualSrc} alt="Actual screenshot" className="block w-full h-auto [grid-area:1/1]" />
-                    <div
-                      className="pointer-events-none [grid-area:1/1]"
-                      style={{ clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}
-                    >
-                      <img src={baseSrc} alt="Baseline screenshot" className="block w-full h-auto" />
-                    </div>
-                    <div
-                      className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-sky-400 shadow-[0_0_12px_rgba(56,189,248,0.8)]"
-                      style={{ left: `${sliderPct}%` }}
-                    />
+                  <div className="mx-auto w-full max-w-4xl border border-slate-700">
+                    <CompareSlider baseSrc={baseSrc} actualSrc={actualSrc} value={sliderPct} onChange={setSliderPct} />
                   </div>
                 </div>
               )}
@@ -298,7 +278,7 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                     />
                     <span>Actual Blend ({onionOpacity}%)</span>
                   </div>
-                  <div className="mx-auto grid w-full max-w-4xl items-start overflow-hidden rounded-lg border border-slate-700 bg-slate-950">
+                  <div className="mx-auto grid w-full max-w-4xl items-start border border-slate-700 bg-slate-950">
                     <img src={baseSrc} alt="Baseline layer" className="block w-full h-auto [grid-area:1/1]" />
                     <img
                       src={actualSrc}
@@ -317,7 +297,7 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                       Baseline{job.baselineVersion ? ` v${job.baselineVersion}` : ''}
                     </div>
                     {baseSrc ? (
-                      <img src={baseSrc} alt="Baseline" className="w-full rounded-lg border border-slate-700" />
+                      <img src={baseSrc} alt="Baseline" className="w-full border border-slate-700" />
                     ) : (
                       <div className="rounded-lg border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
                         Bootstrapped on this run
@@ -326,12 +306,12 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                   </div>
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-slate-400">Actual Capture</div>
-                    <img src={actualSrc} alt="Actual" className="w-full rounded-lg border border-slate-700" />
+                    <img src={actualSrc} alt="Actual" className="w-full border border-slate-700" />
                   </div>
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-rose-300">Pixel Diff Heatmap</div>
                     {diffSrc ? (
-                      <img src={diffSrc} alt="Diff" className="w-full rounded-lg border border-rose-500/40" />
+                      <img src={diffSrc} alt="Diff" className="w-full border border-rose-500/40" />
                     ) : (
                       <div className="rounded-lg border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
                         No prior baseline to diff
@@ -348,9 +328,9 @@ export function VisualDiffViewer({ job, userRole, onClose, onReviewed }: Props) 
                     Highlighted rose pixels indicate exact visual mutations outside masked regions
                   </div>
                   {diffSrc ? (
-                    <img src={diffSrc} alt="Pixel diff heatmap" className="w-full rounded-lg border border-rose-500/40" />
+                    <img src={diffSrc} alt="Pixel diff heatmap" className="w-full border border-rose-500/40" />
                   ) : (
-                    <img src={actualSrc} alt="Actual screenshot" className="w-full rounded-lg border border-slate-700" />
+                    <img src={actualSrc} alt="Actual screenshot" className="w-full border border-slate-700" />
                   )}
                 </div>
               )}
