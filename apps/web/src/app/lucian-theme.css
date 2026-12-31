@@ -1,0 +1,86 @@
+/* Maps Tailwind's palette, radii and transitions to the Lucian UX/UI tokens (dark), so the utility classes in the
+   components need no change. Unlayered on purpose: it has to win over Tailwind's own theme layer.
+   Token values: Lucian UX/UI Prompt, MIT License (c) 2026 Seokwoooo, https://lucianlabs.dev/uxui-prompt/ */
+:root {
+  color-scheme: dark;
+
+  /* Lucian tokens */
+  --ux-page: #07080d;
+  --ux-surface: #13141c;
+  --ux-surface-2: #1a1b25;
+  --ux-surface-3: #252632;
+  --ux-ink: #f4f0e8;
+  --ux-ink-2: rgba(244, 240, 232, .68);
+  --ux-line-2: rgba(255, 255, 255, .16);
+  --ux-mint: #7ee8c0;
+  --ux-warn: #ffb26b;
+  --ux-danger: #ff7d8c;
+  --ux-shadow: rgba(0, 0, 0, .45);
+  --ux-shadow-strong: rgba(0, 0, 0, .72);
+  --ux-ease: cubic-bezier(.2, .8, .2, 1);
+  --ux-spring: cubic-bezier(.34, 1.45, .64, 1);
+  --ux-accent: #8cc8ff;
+
+  /* Slate: page, surfaces, lines and text */
+  --color-slate-950: var(--ux-page);
+  --color-slate-900: var(--ux-surface);
+  --color-slate-800: var(--ux-surface-3);
+  --color-slate-700: #393a43;
+  --color-slate-600: #55565f;
+  --color-slate-500: #918f8e; /* darkest text that reaches 4.5:1 on a surface */
+  --color-slate-400: #aca9a7;
+  --color-slate-300: #c7c4bf;
+  --color-slate-200: #dedad3;
+  --color-slate-100: var(--ux-ink);
+
+  /* Accent and states. The -500 greens, ambers and blues carry dark text, the -500 rose white text. */
+  --color-sky-300: color-mix(in oklab, #8cc8ff 82%, white);
+  --color-sky-400: var(--ux-accent);
+  --color-sky-500: var(--ux-accent);
+  --color-sky-600: #1d69ba;
+  --color-emerald-200: #c5f6e2;
+  --color-emerald-300: #a2efd1;
+  --color-emerald-400: var(--ux-mint);
+  --color-emerald-500: #5fd9ac;
+  --color-emerald-600: #0b7a58;
+  --color-amber-200: #ffdcb8;
+  --color-amber-300: #ffc792;
+  --color-amber-400: var(--ux-warn);
+  --color-amber-500: #ffa24d;
+  --color-rose-200: #ffc9d0;
+  --color-rose-300: #ffa3ae;
+  --color-rose-400: var(--ux-danger);
+  --color-rose-500: #d43a53;
+  --color-rose-600: #c42e48;
+
+  /* Shape and motion */
+  --radius-md: .5rem;     /* 8px */
+  --radius-lg: .625rem;   /* 10px: buttons, inputs */
+  --radius-xl: .875rem;   /* 14px: cards */
+  --radius-2xl: 1.25rem;  /* 20px: dialogs */
+  --default-transition-duration: .2s;
+  --default-transition-timing-function: var(--ux-ease);
+}
+
+body {
+  background-color: var(--ux-page);
+  color: var(--ux-ink);
+  letter-spacing: -.01em;
+  -webkit-font-smoothing: antialiased;
+}
+code, pre, .font-mono { letter-spacing: 0; font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--ux-accent); outline-offset: 3px; }
+button:not(:disabled) {
+  cursor: pointer;
+  transition: background-color .2s var(--ux-ease), border-color .2s var(--ux-ease),
+              color .2s var(--ux-ease), transform .3s var(--ux-spring);
+}
+button:not(:disabled):active { transform: scale(.97); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -17,6 +17,90 @@ interface Props {
   onUpdated: () => void;
 }
 
+// Lucian UX/UI Prompt #176 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#176
+function BaselineCard({
+  baseline: b,
+  canReview,
+  busy,
+  onRollback,
+}: {
+  baseline: BaselineItem;
+  canReview: boolean;
+  busy: boolean;
+  onRollback: (versionNum: number) => void;
+}) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const shownNum = picked ?? b.currentVersion;
+  const shown = b.versions.find((v) => v.versionNum === shownNum);
+  const isCurrent = shownNum === b.currentVersion;
+  const src = artifactUrl(isCurrent ? b.url : shown?.url);
+
+  return (
+    <div className="flex flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60">
+      <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
+        <div className="min-w-0">
+          <div className="truncate font-mono text-xs font-semibold text-sky-300">{b.shardKey}</div>
+          <div className="font-mono text-[11px] text-slate-400">
+            {b.width}×{b.height} · Active: <strong className="text-emerald-300">v{b.currentVersion}</strong>
+          </div>
+        </div>
+        <span className="shrink-0 text-[11px] text-slate-500">{new Date(b.updatedAt).toLocaleString()}</span>
+      </div>
+
+      {/* The whole page can be scrolled through: what differs between two versions may be far down. */}
+      <div
+        role="region"
+        aria-label={`${b.shardKey} v${shownNum}`}
+        tabIndex={0}
+        className="h-64 overflow-y-auto border-b border-slate-800 bg-slate-950 focus-visible:-outline-offset-2"
+      >
+        {/* Keyed by source: the previous version must not stay on screen while the next one loads. */}
+        {src && <img key={src} src={src} alt={`${b.shardKey}, version ${shownNum}`} className="mx-auto max-w-full" />}
+      </div>
+
+      <div className="space-y-3 p-4">
+        <div className="flex items-center gap-3">
+          <History className="h-3.5 w-3.5 shrink-0 text-sky-400" aria-hidden="true" />
+          <div role="group" aria-label={`Versions of ${b.shardKey}`} className="u176-film font-mono">
+            {b.versions.map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                aria-pressed={v.versionNum === shownNum}
+                onClick={() => setPicked(v.versionNum)}
+              >
+                v{v.versionNum}
+              </button>
+            ))}
+          </div>
+          {isCurrent ? (
+            <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+              ACTIVE
+            </span>
+          ) : (
+            canReview && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onRollback(shownNum)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+              >
+                <RotateCcw className="h-3 w-3" /> Rollback to v{shownNum}
+              </button>
+            )
+          )}
+        </div>
+        {shown && (
+          <p className="text-[11px] text-slate-400">
+            {shown.approvedBy} · {new Date(shown.createdAt).toLocaleString()}
+            {shown.note && <span className="block break-words">{shown.note}</span>}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function BaselinesView({ suites, userRole, onUpdated }: Props) {
   const [suiteId, setSuiteId] = useState(suites[0]?.id || '');
   const [baselines, setBaselines] = useState<BaselineItem[]>([]);
@@ -54,7 +138,7 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
 
   const handleRollback = async (shardKey: string, versionNum: number) => {
     if (!canReview || !suiteId) return;
-    setBusyKey(`${shardKey}:${versionNum}`);
+    setBusyKey(shardKey);
     setNotice(null);
     setError(null);
     try {
@@ -110,71 +194,13 @@ export function BaselinesView({ suites, userRole, onUpdated }: Props) {
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {baselines.map((b) => (
-            <div
+            <BaselineCard
               key={b.shardKey}
-              className="rounded-xl border border-slate-800 bg-slate-900/60 overflow-hidden flex flex-col"
-            >
-              <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-                <div>
-                  <div className="font-mono text-xs font-semibold text-sky-300">{b.shardKey}</div>
-                  <div className="font-mono text-[11px] text-slate-400">
-                    {b.width}×{b.height} · Active: <strong className="text-emerald-300">v{b.currentVersion}</strong>
-                  </div>
-                </div>
-                <span className="text-[11px] text-slate-500">
-                  {new Date(b.updatedAt).toLocaleString()}
-                </span>
-              </div>
-
-              <div className="h-44 bg-slate-950 border-b border-slate-800 overflow-hidden">
-                <img
-                  src={artifactUrl(b.url)}
-                  alt={b.shardKey}
-                  className="h-full w-full object-cover object-top"
-                />
-              </div>
-
-              <div className="p-4 space-y-2">
-                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  <History className="h-3.5 w-3.5 text-sky-400" />
-                  Version History ({b.versions.length})
-                </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                  {b.versions.map((v) => {
-                    const isCurrent = v.versionNum === b.currentVersion;
-                    return (
-                      <div
-                        key={v.id}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-semibold text-white">v{v.versionNum}</span>
-                            {isCurrent && (
-                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                                ACTIVE
-                              </span>
-                            )}
-                            <span className="truncate text-[11px] text-slate-400">{v.approvedBy}</span>
-                          </div>
-                          {v.note && <div className="text-[11px] text-slate-500 truncate">{v.note}</div>}
-                        </div>
-                        {!isCurrent && canReview && (
-                          <button
-                            type="button"
-                            disabled={busyKey === `${b.shardKey}:${v.versionNum}`}
-                            onClick={() => void handleRollback(b.shardKey, v.versionNum)}
-                            className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
-                          >
-                            <RotateCcw className="h-3 w-3" /> Rollback
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
+              baseline={b}
+              canReview={canReview}
+              busy={busyKey === b.shardKey}
+              onRollback={(versionNum) => void handleRollback(b.shardKey, versionNum)}
+            />
           ))}
         </div>
       )}

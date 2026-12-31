@@ -100,6 +100,8 @@ async function run() {
       () => document.body.textContent?.includes('pixel diff') && document.body.textContent?.includes('Failed'),
       { timeout: 45_000 },
     );
+    // The shards opened below must be finished too, not only the first one that failed.
+    await page.getByRole('progressbar', { name: 'Run progress' }).waitFor({ state: 'detached', timeout: 45_000 });
     console.log('  -> PASS: Regression Run detected live pixel diff & assertion failure via NATS + Chromium.');
 
     console.log('[E2E 3/3] Visual Diff Inspector (Split Slider + Onion Skin) + Reject/Approve + CI Gate + Rollback + JUnit XML...');
@@ -158,7 +160,12 @@ async function run() {
       // Verify Baselines tab shows v2 active and rolls back to v1!
       await page.getByRole('button', { name: /Baselines & Rollback/i }).click();
       await page.getByText('v2', { exact: true }).first().waitFor({ timeout: 10_000 });
-      await page.getByRole('button', { name: 'Rollback', exact: true }).first().click();
+      // Only the shard approved above has a second version, and with it a v2 to see and a v1 to go back to.
+      const card = page.getByRole('group', { name: 'Versions of starter-standard__desktop' });
+      await card.getByRole('button', { name: 'v1' }).click();
+      const preview = page.getByRole('img', { name: 'starter-standard__desktop, version 1' });
+      await preview.evaluate((img: HTMLImageElement) => img.decode());
+      await page.getByRole('button', { name: 'Rollback to v1' }).click();
       await page.getByText(/Rolled back/i).waitFor({ timeout: 10_000 });
 
       const green = await runCiStep(workflow, ciToken, ciDir);
@@ -231,8 +238,8 @@ async function run() {
     await guest.getByText('Invited Viewer').waitFor({ timeout: 10_000 });
     await secondTab.close();
 
-    page.once('dialog', (d) => void d.accept());
     await page.getByRole('button', { name: `Disable ${viewerEmail}` }).click();
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Disable account' }).click();
     await guest.getByRole('button', { name: 'Sign In' }).waitFor({ timeout: 20_000 });
     await guestCtx.close();
 

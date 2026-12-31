@@ -1,0 +1,70 @@
+/* Element styles ported from Lucian UX/UI Prompt, MIT License (c) 2026 Seokwoooo, https://lucianlabs.dev/uxui-prompt/
+   Class names keep the number of the element they come from. */
+
+/* Lucian UX/UI Prompt #060 · compare slider · https://lucianlabs.dev/uxui-prompt/#060
+   Screenshots stay untouched: no rounding, filter, tint or label on top of them, and a neutral line between them. */
+.u060 { position: relative; display: grid; align-items: start; overflow: clip; cursor: ew-resize; user-select: none; -webkit-user-select: none; touch-action: pan-y; }
+.u060:focus-visible { outline-offset: 4px; }
+.u060 > * { grid-area: 1 / 1; min-width: 0; }
+.u060 img { display: block; width: 100%; height: auto; -webkit-user-drag: none; }
+.u060-base { clip-path: inset(0 calc(100% - var(--x)) 0 0); }
+.u060-line { position: absolute; top: 0; bottom: 0; left: var(--x); width: 2px; margin-left: -1px; background: rgba(255, 255, 255, .95); box-shadow: 0 0 0 1px rgba(0, 0, 0, .35); }
+/* Sticky: on a long page the handle stays in view while the dialog scrolls. */
+.u060-hd { position: sticky; top: calc(50% - 24px); display: grid; place-items: center; width: 48px; height: 48px; margin: 24px 0 24px -23px; border-radius: 50%; background: rgba(255, 255, 255, .95); color: #16151b; box-shadow: 0 12px 26px -8px rgba(0, 0, 0, .55); transition: transform .4s var(--ux-spring); }
+.u060:hover .u060-hd { transform: scale(1.06); }
+.u060.drag .u060-hd { transform: scale(1.18); }
+.u060-hd svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; transition: transform .3s var(--ux-spring); }
+.u060.drag .u060-hd svg { transform: scaleX(1.25); }
+@media (max-width: 640px) { .u060-hd { width: 36px; height: 36px; margin-left: -17px; } } /* small screenshots: hide less of them */
+
+/* Lucian UX/UI Prompt #238 · uptime bars · https://lucianlabs.dev/uxui-prompt/#238 */
+.u238-bar { display: flex; gap: 8px; height: 96px; }
+.u238-bar button { position: relative; flex: 1 0 28px; max-width: 48px; border-radius: 6px; background: var(--ux-surface-3); overflow: hidden; }
+.u238-bar i { position: absolute; inset: auto 0 0; border-radius: inherit; background: var(--ux-danger); transform-origin: 50% 100%; animation: u238-in .45s cubic-bezier(.3, 1.4, .5, 1) backwards; animation-delay: calc(var(--i) * 18ms); }
+.u238-bar .ok i { background: var(--ux-mint); }
+.u238-bar button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--ux-surface), 0 0 0 4px var(--ux-ink); }
+@keyframes u238-in { from { transform: scaleY(0); } }
+
+/* Lucian UX/UI Prompt #176 · version filmstrip · https://lucianlabs.dev/uxui-prompt/#176 */
+.u176-film { display: flex; flex: 1; gap: 2px; min-width: 0; padding: 4px; margin: -4px; overflow-x: auto; }
+.u176-film button { flex: none; min-height: 34px; padding: 5px 10px; border-radius: 5px; color: var(--ux-ink-2); font-size: 12px; }
+.u176-film button[aria-pressed="true"] { background: var(--ux-surface-3); color: var(--ux-ink); }
+
+/* Lucian UX/UI Prompt #083 · queue bar turning into progress · https://lucianlabs.dev/uxui-prompt/#083 */
+.u083-trk { position: relative; height: 6px; border-radius: 3px; background: var(--ux-surface-3); overflow: hidden; }
+.u083-seg { position: absolute; top: 0; bottom: 0; border-radius: inherit; background: var(--ux-accent); transition: opacity .4s; }
+.u083-seg.a { animation: u083-a 1.6s cubic-bezier(.65, .05, .35, 1) infinite; }
+.u083-seg.b { animation: u083-b 1.6s cubic-bezier(.25, .6, .4, 1) .55s infinite backwards; }
+@keyframes u083-a { 0% { left: -35%; right: 100%; } 60%, 100% { left: 100%; right: -90%; } }
+@keyframes u083-b { 0% { left: -200%; right: 100%; } 60%, 100% { left: 107%; right: -8%; } }
+.u083-fill { position: absolute; inset: 0; border-radius: inherit; background: var(--ux-accent); transform-origin: 0 50%; transform: scaleX(var(--p)); opacity: 0; transition: transform .5s var(--ux-ease), opacity .3s; }
+.is-det .u083-seg { opacity: 0; }
+.is-det .u083-fill { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .u083-seg.a { animation: none; left: 0; right: 65%; }
+  .u083-seg.b { display: none; }
+}
+
+/* Lucian UX/UI Prompt #008 · copy button that turns into a check · https://lucianlabs.dev/uxui-prompt/#008 */
+.u008-ic { position: relative; width: 14px; height: 14px; }
+.u008-ic svg { position: absolute; inset: 0; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; transition: opacity .25s var(--ux-ease), transform .5s var(--ux-spring); }
+.u008-ok { opacity: 0; transform: scale(.4) rotate(-30deg); }
+.u008-ok path { stroke-width: 2.6; stroke-dasharray: 22; stroke-dashoffset: 22; transition: stroke-dashoffset .4s var(--ux-ease) .1s; }
+.u008.is-copied { background: var(--ux-mint); }
+.u008.is-copied .u008-cp { opacity: 0; transform: scale(.4) rotate(30deg); }
+.u008.is-copied .u008-ok { opacity: 1; transform: none; }
+.u008.is-copied .u008-ok path { stroke-dashoffset: 0; }
+
+/* Lucian UX/UI Prompt #436 · delete confirmation · https://lucianlabs.dev/uxui-prompt/#436 */
+.u436 { width: 320px; max-width: calc(100vw - 32px); margin: auto; padding: 22px 22px 20px; border: 0; border-radius: 20px; background: var(--ux-surface-2); color: var(--ux-ink); box-shadow: 0 0 0 1px var(--ux-line-2), 0 28px 56px -24px var(--ux-shadow-strong), 0 4px 12px -4px var(--ux-shadow); animation: u436-in .55s cubic-bezier(.3, 1.45, .5, 1); }
+.u436::backdrop { background: rgba(0, 0, 0, .75); }
+@keyframes u436-in { from { opacity: 0; transform: translateY(14px) scale(.9); } }
+.u436-ic { display: grid; place-items: center; width: 60px; height: 60px; margin-bottom: 16px; border-radius: 18px; background: color-mix(in srgb, var(--ux-danger) 12%, transparent); color: var(--ux-danger); }
+.u436 h3 { font-size: 17px; font-weight: 700; letter-spacing: -.025em; overflow-wrap: anywhere; }
+.u436 p { margin: 6px 0 20px; font-size: 13px; line-height: 1.55; color: var(--ux-ink-2); }
+.u436-bs { display: flex; gap: 8px; }
+.u436-bs button { flex: 1; height: 42px; border-radius: 12px; font-size: 14px; font-weight: 650; }
+.u436-no { box-shadow: inset 0 0 0 1px var(--ux-line-2); }
+.u436-no:hover { background: color-mix(in srgb, var(--ux-ink) 6%, transparent); }
+.u436-ok { background: var(--color-rose-500); color: #fff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16); }
+.u436-ok:hover { background: var(--color-rose-600); }

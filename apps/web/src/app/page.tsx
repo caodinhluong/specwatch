@@ -53,6 +53,7 @@ import { AnalyticsView } from '@/components/AnalyticsView';
 import { FleetWebhooksView } from '@/components/FleetWebhooksView';
 import { PasswordModal } from '@/components/PasswordModal';
 import { TeamView } from '@/components/TeamView';
+import { QueueBar } from '@/components/QueueBar';
 
 type Tab = 'runs' | 'baselines' | 'analytics' | 'fleet' | 'team';
 
@@ -257,7 +258,7 @@ export default function SpecWatchDashboard() {
 
   if (!authChecked) {
     return (
-      <div className="min-h-screen bg-[#070b14] text-slate-400 flex items-center justify-center text-sm">
+      <div className="min-h-screen bg-slate-950 text-slate-400 flex items-center justify-center text-sm">
         Checking SpecWatch session...
       </div>
     );
@@ -354,8 +355,8 @@ export default function SpecWatchDashboard() {
   ] as const;
 
   return (
-    <div className="min-h-screen bg-[#070b14] text-slate-100">
-      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#070b14]/90 backdrop-blur-md">
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-3">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-500/40 bg-sky-500/15 text-sky-400">
@@ -690,6 +691,15 @@ export default function SpecWatchDashboard() {
                     </div>
                   )}
                 </div>
+
+                {runDetail && (runDetail.run.status === 'queued' || runDetail.run.status === 'running') && (
+                  <QueueBar
+                    key={runDetail.run.id}
+                    status={runDetail.run.status}
+                    done={runDetail.run.passedJobs + runDetail.run.failedJobs}
+                    total={runDetail.run.totalJobs}
+                  />
+                )}
 
                 {runDetail && (
                   <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/70 bg-slate-950/40 px-5 py-2 text-[11px]">

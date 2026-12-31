@@ -1,33 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Copy, GitBranch, KeyRound, X } from 'lucide-react';
+import { GitBranch, KeyRound, X } from 'lucide-react';
 import { API_BASE, api, type CiTokenItem, type SuiteItem } from '@/lib/api';
 import { buildWorkflow } from '@/lib/ciSnippet';
+import { CopyButton } from '@/components/CopyButton';
 
 interface Props {
   suite: SuiteItem;
   canManageTokens: boolean;
   onClose: () => void;
-}
-
-function CopyButton({ text, label }: { text: string; label: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      onClick={() =>
-        void navigator.clipboard.writeText(text).then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1800);
-        })
-      }
-      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-    >
-      {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-      {copied ? 'Copied' : label}
-    </button>
-  );
 }
 
 export function CiSnippetModal({ suite, canManageTokens, onClose }: Props) {

@@ -94,7 +94,7 @@ export function AuthGate({ onAuthenticated, setupToken }: Props) {
   };
 
   return (
-    <div className="min-h-screen bg-[#070b14] text-slate-100 flex items-center justify-center p-5">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-5">
       <div className="w-full max-w-md space-y-6">
         <div className="text-center space-y-2">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-sky-500/40 bg-sky-500/15 text-sky-400">
